@@ -3990,14 +3990,14 @@ describe("onIdleResume", () => {
     db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
   });
 
-  test("front-trim seen before any summary still ships it after the count catches up", () => {
-    const SID = "trim-latch-sess";
-    const PROJECT = "/test/trim-latch";
+  test.each([0, 1] as const)("Layer %i trim survives restart", (layer) => {
+    const SID = `trim-latch-sess-${layer}`;
+    const PROJECT = `/test/trim-latch-${layer}`;
     const pid = ensureProject(PROJECT);
     resetCalibration(SID);
     setModelLimits({ context: 100_000, output: 4_000 });
     calibrate(0);
-    setForceMinLayer(1, SID);
+    setForceMinLayer(layer, SID);
 
     const full = Array.from({ length: 8 }, (_, i) =>
       makeMsg(`tl-${i}`, i % 2 === 0 ? "user" : "assistant", `turn ${i}`, SID),
@@ -4010,7 +4010,7 @@ describe("onIdleResume", () => {
       projectPath: PROJECT,
       sessionID: SID,
     });
-    expect(trimmed.layer).toBe(1);
+    expect(trimmed.layer).toBe(layer);
     expect(trimmed.distilledTokens).toBe(0);
 
     // Host appends 4 more, so the raw count is back at the 8-message watermark.
@@ -4025,7 +4025,10 @@ describe("onIdleResume", () => {
         ),
       ),
     ];
-    transform({ messages: caughtUp, projectPath: PROJECT, sessionID: SID });
+    expect(
+      transform({ messages: caughtUp, projectPath: PROJECT, sessionID: SID })
+        .layer,
+    ).toBe(layer);
 
     // The summary of the trimmed turns becomes available.
     db()
@@ -4052,6 +4055,7 @@ describe("onIdleResume", () => {
     setLastTurnAtForTest(SID, Date.now());
     saveGradientState(SID);
     evictSession(SID);
+    setForceMinLayer(1, SID);
     const resumed = transform({
       messages: nextTurn,
       projectPath: PROJECT,
