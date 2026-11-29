@@ -1079,7 +1079,8 @@ function getSessionState(sessionID: string): SessionState {
         state.maxSustainedLayer = 1;
       }
       state.priorPrefixShipped =
-        state.lastLayer >= 1 && persisted.bustRateEMA !== 0;
+        persisted.bustRateEMA === 1 ||
+        (state.lastLayer >= 1 && persisted.bustRateEMA !== 0);
       state.lastKnownInput = persisted.lastKnownInput;
       // v43: restore the last-sent message count so the calibrated-delta
       // estimate identifies only genuinely-new messages on the resume turn
