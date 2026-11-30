@@ -10,6 +10,7 @@
 
 import {
   existsSync,
+  lstatSync,
   readFileSync,
   writeFileSync,
   mkdirSync,
@@ -468,20 +469,26 @@ function buildSection(
 // Export
 // ---------------------------------------------------------------------------
 
+type LoreExportOutcome = "read-only" | "unavailable" | undefined;
+type LoreExportOptions = { automatic?: boolean };
+
 /**
  * Write a pointer to `.lore.md` inside the agents file (AGENTS.md / CLAUDE.md),
  * preserving all non-lore content. Also writes `.lore.md` with the actual
  * knowledge entries as a side effect.
  */
-export function exportToFile(input: {
-  projectPath: string;
-  filePath: string;
-  entries?: ltm.KnowledgeEntry[];
-}): void {
+export function exportToFile(
+  input: LoreExportOptions & {
+    projectPath: string;
+    filePath: string;
+    entries?: ltm.KnowledgeEntry[];
+  },
+): LoreExportOutcome {
   if (isHostedMode()) return;
 
   // Write the actual entries to .lore.md first.
-  exportLoreFile(input.projectPath, input.entries);
+  const outcome = exportLoreFile(input.projectPath, input.entries, input);
+  if (outcome !== undefined) return outcome;
 
   // Build a pointer section for the agents file instead of full entries.
   const pointerBody =
@@ -508,6 +515,7 @@ export function exportToFile(input: {
 
   mkdirSync(dirname(input.filePath), { recursive: true });
   writeFileSync(input.filePath, result, "utf8");
+  return undefined;
 }
 
 /**
@@ -806,18 +814,23 @@ export function loreFileExists(projectPath: string): boolean {
   return existsSync(join(projectPath, LORE_FILE));
 }
 
+function fsErrorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null | undefined)?.code;
+}
+
 /**
  * Export current knowledge entries to `.lore.md` in the project root.
  * The entire file is lore-owned — no section markers, no content to preserve.
  *
- * Skips the write if the content hash matches the cached hash (DB state
- * unchanged since last export), avoiding unnecessary filesystem writes
- * and mtime bumps.
+ * An unchanged cache hash preserves on-disk edits for the importer.
+ * Automatic callers get a distinct result if the write is read-only or the
+ * file is unavailable, so they do not publish a pointer to an unusable file.
  */
 export function exportLoreFile(
   projectPath: string,
   entries?: ltm.KnowledgeEntry[],
-): void {
+  options?: LoreExportOptions,
+): LoreExportOutcome {
   if (isHostedMode()) return;
   if (!loreConfig().loreFile.enabled) return;
 
@@ -827,23 +840,36 @@ export function exportLoreFile(
 
   const fp = join(projectPath, LORE_FILE);
 
-  // Skip write if content hash matches cached hash (DB state unchanged).
   const cached = getCache(fp);
-  if (cached && cached.hash === contentHash) {
-    return;
-  }
-
-  // Content changed — write and update cache.
   // Wrap in try-catch to silently handle ENOENT (project dir deleted/renamed
   // mid-session). Other FS errors (EACCES, EIO) still propagate.
   try {
-    writeFileSync(fp, content, "utf8");
-    const { mtimeMs } = statSync(fp);
-    setCache(fp, { mtimeMs, hash: contentHash });
+    const unchanged = cached?.hash === contentHash;
+    if (options?.automatic) {
+      const file = lstatSync(fp, { throwIfNoEntry: false });
+      // A matching cache hash never authorizes recovery writes. An existing
+      // non-regular target is also unsuitable for an idle export or pointer.
+      if (unchanged) return file?.isFile() ? undefined : "unavailable";
+      if (file && !file.isFile()) return "unavailable";
+    } else if (unchanged) return;
+    try {
+      writeFileSync(fp, content, "utf8");
+    } catch (e: unknown) {
+      if (options?.automatic && fsErrorCode(e) === "EROFS") {
+        return "read-only";
+      }
+      throw e;
+    }
+    const file = options?.automatic ? lstatSync(fp) : statSync(fp);
+    if (options?.automatic && !file.isFile()) return "unavailable";
+    setCache(fp, { mtimeMs: file.mtimeMs, hash: contentHash });
   } catch (e: unknown) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (fsErrorCode(e) === "ENOENT") {
+      return options?.automatic ? "unavailable" : undefined;
+    }
     throw e;
   }
+  return undefined;
 }
 
 /**
