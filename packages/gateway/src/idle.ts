@@ -11,8 +11,8 @@
  * to fire ~45s before cache TTL expiry, not after the idle timeout.
  */
 
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   temporal,
   distillation,
@@ -25,12 +25,12 @@ import {
   latReader,
   log,
   config as loreConfig,
+  isHostedMode,
+  LORE_FILE,
   exportToFile,
   exportLoreFile,
   exportInlineToAgentsFile,
-  removeLoreSectionFromFile,
   resolveAgentsFileName,
-  otherAgentsFileCandidate,
   saveSessionCosts,
   saveSessionTracking,
   saveGradientState,
@@ -1100,6 +1100,26 @@ export function touchSession(
 // buildIdleWorkHandler
 // ---------------------------------------------------------------------------
 
+const READ_ONLY_LORE_EXPORT_LIMIT = 3;
+const READ_ONLY_LORE_EXPORT_PAUSE_MS = 5 * 60_000;
+// Keep the retry state bounded. An evicted checkout can retry on a later pass.
+const MAX_READ_ONLY_LORE_EXPORT_PATHS = 1024;
+const idleLoreExportOptions = { automatic: true };
+
+function loreDestinationIdentity(filePath: string): string | undefined {
+  try {
+    const dir = statSync(dirname(filePath), { bigint: true });
+    const file = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!dir.isDirectory() || (file && !file.isFile())) return;
+    const leaf = file
+      ? `${file.dev}:${file.ino}:${file.birthtimeNs}`
+      : "missing";
+    return `${dir.dev}:${dir.ino}:${dir.birthtimeNs}/${leaf}`;
+  } catch {
+    // A failed identity probe must not prevent the exporter from trying.
+  }
+}
+
 /**
  * Build the idle work handler that runs the same background tasks as
  * OpenCode/Pi adapters on session idle:
@@ -1127,6 +1147,13 @@ export function buildIdleWorkHandler(
   state: SessionState,
   releaseDistillationClaim?: () => void,
 ) => Promise<void> {
+  // Track the destination, not the session or canonical project ID: sessions
+  // share a checkout, but worktrees of the same repo can have different mounts.
+  const readOnlyLoreExports = new Map<
+    string,
+    { destination: string; failures: number; retryAt?: number }
+  >();
+
   return async (
     sessionID: string,
     state: SessionState,
@@ -1627,9 +1654,24 @@ export function buildIdleWorkHandler(
 
     // 6. Knowledge export (.lore.md + optional agents file)
     //    Reuses `entries` from step 4 (re-queried only if consolidation mutated).
-    if (cfg.knowledge.enabled) {
+    if (cfg.knowledge.enabled && entries.length > 0 && !isHostedMode()) {
+      const loreFilePath = cfg.loreFile.enabled
+        ? join(projectPath, LORE_FILE)
+        : undefined;
+      const previous = loreFilePath
+        ? readOnlyLoreExports.get(loreFilePath)
+        : undefined;
+      // The pathname may outlive either its checkout or its file. These
+      // snapshots only scope retry state; they never establish write authority.
+      const destination = loreFilePath
+        ? loreDestinationIdentity(loreFilePath)
+        : undefined;
+      const streak =
+        previous?.destination === destination ? previous : undefined;
+      const paused =
+        streak?.retryAt !== undefined && performance.now() < streak.retryAt;
       try {
-        if (entries.length > 0) {
+        if (!paused) {
           // Resolve the host filename. The idle exporter is the authoritative
           // writer, so it feeds the session's client identity: an "auto" path
           // writes CLAUDE.md for Claude Code sessions (its canonical memory
@@ -1641,29 +1683,54 @@ export function buildIdleWorkHandler(
             projectPath,
           });
           const filePath = join(projectPath, agentsFileName);
-          let wroteAgentsFile = false;
-          if (cfg.loreFile.enabled && cfg.agentsFile.enabled) {
-            // Default: .lore.md + agents-file pointer
-            exportToFile({ projectPath, filePath, entries });
-            wroteAgentsFile = true;
-          } else if (cfg.loreFile.enabled) {
-            // .lore.md only
-            exportLoreFile(projectPath, entries);
-          } else if (cfg.agentsFile.enabled) {
-            // Inline knowledge in the agents file (no .lore.md)
+          const outcome = loreFilePath
+            ? cfg.agentsFile.enabled
+              ? exportToFile({
+                  projectPath,
+                  filePath,
+                  entries,
+                  ...idleLoreExportOptions,
+                })
+              : exportLoreFile(projectPath, entries, idleLoreExportOptions)
+            : undefined;
+
+          if (loreFilePath) readOnlyLoreExports.delete(loreFilePath);
+          if (loreFilePath && outcome === "read-only") {
+            // Only retain strikes for a stable observed destination. A time
+            // limit also permits a retry after an in-place remount or repair.
+            if (
+              destination !== undefined &&
+              destination === loreDestinationIdentity(loreFilePath)
+            ) {
+              const failures =
+                (streak?.retryAt === undefined ? (streak?.failures ?? 0) : 0) +
+                1;
+              const retryAt =
+                failures === READ_ONLY_LORE_EXPORT_LIMIT
+                  ? performance.now() + READ_ONLY_LORE_EXPORT_PAUSE_MS
+                  : undefined;
+              readOnlyLoreExports.set(loreFilePath, {
+                destination,
+                failures,
+                retryAt,
+              });
+              if (readOnlyLoreExports.size > MAX_READ_ONLY_LORE_EXPORT_PATHS) {
+                const oldest = readOnlyLoreExports.keys().next().value;
+                if (oldest !== undefined) readOnlyLoreExports.delete(oldest);
+              }
+              if (retryAt !== undefined) {
+                log.warn(
+                  "Pausing automatic .lore.md export for five minutes: read-only filesystem.",
+                );
+              }
+            }
+          } else if (!loreFilePath && cfg.agentsFile.enabled) {
             exportInlineToAgentsFile({ projectPath, filePath, entries });
-            wroteAgentsFile = true;
           }
-          // else: both disabled — no markdown file
-          // In "auto" mode, strip a stale managed section from the OTHER
-          // candidate so a target flip (AGENTS.md <-> CLAUDE.md) never leaves a
-          // duplicate. Never touches an explicitly configured file's twin.
-          if (wroteAgentsFile && cfg.agentsFile.path === "auto") {
-            const other = otherAgentsFileCandidate(agentsFileName);
-            if (other) removeLoreSectionFromFile(join(projectPath, other));
-          }
+          // Idle export never edits the unselected agents file, even in auto mode.
         }
       } catch (e) {
+        if (loreFilePath) readOnlyLoreExports.delete(loreFilePath);
         log.error("idle knowledge export error:", e);
       }
     }

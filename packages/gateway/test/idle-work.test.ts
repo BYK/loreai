@@ -10,12 +10,15 @@
  */
 import { describe, test, expect, beforeEach, afterEach, vi } from "vitest";
 import {
+  mkdirSync,
   mkdtempSync,
+  renameSync,
   rmSync,
   readdirSync,
   readFileSync,
   writeFileSync,
   existsSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +39,8 @@ import { resetPipelineState } from "../src/pipeline";
 import { compressBody } from "../src/cache-analytics";
 import {
   ltm,
+  LORE_FILE,
+  log,
   temporal,
   distillation,
   embedding,
@@ -49,9 +54,18 @@ import {
   setConsecutiveBustsForTest,
   setLastTurnAtForTest,
   evictSession,
+  load,
 } from "@loreai/core";
 import type { LLMClient } from "@loreai/core";
 import type { SessionState } from "../src/translate/types";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    writeFileSync: vi.fn(fs.writeFileSync),
+  };
+});
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -992,7 +1006,341 @@ describe("buildIdleWorkHandler", () => {
     expect(files.some((f) => f === "AGENTS.md" || f === ".lore.md")).toBe(true);
   });
 
-  test("auto: a Claude Code session writes CLAUDE.md and strips a stale AGENTS.md section", async () => {
+  describe("read-only knowledge exports", () => {
+    function seedKnowledge(projectPath: string, title: string) {
+      return ltm.create({
+        projectPath,
+        category: "gotcha",
+        title,
+        content: `Knowledge for ${title}.`,
+        scope: "project",
+      });
+    }
+
+    function runExport(
+      handler: ReturnType<typeof buildIdleWorkHandler>,
+      projectPath: string,
+      sessionID = "idle-readonly",
+    ) {
+      return handler(sessionID, makeSessionState({ projectPath, sessionID }));
+    }
+
+    const quietSink = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      captureException: () => {},
+    };
+
+    async function failWrite(target: string, beforeFailure?: () => void) {
+      const { writeFileSync: actualWrite } =
+        await vi.importActual<typeof import("node:fs")>("node:fs");
+      const control = { code: "EROFS" as string | null, attempts: 0 };
+      vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+        if (path === target) {
+          control.attempts++;
+          if (control.code) {
+            beforeFailure?.();
+            throw Object.assign(new Error("simulated file write failure"), {
+              code: control.code,
+              path,
+            });
+          }
+        }
+        actualWrite(path, data, options);
+      });
+      return control;
+    }
+
+    afterEach(() => {
+      vi.mocked(writeFileSync).mockReset();
+      log.registerSink(quietSink);
+    });
+
+    test("stops after three EROFS writes across sessions without capturing an exception", async () => {
+      const projectPath = makeProjectDir();
+      const writablePath = makeProjectDir();
+      seedKnowledge(projectPath, "Read-only project");
+      seedKnowledge(writablePath, "Writable project");
+      const write = await failWrite(join(projectPath, LORE_FILE));
+      const captureException = vi.fn();
+      const error = vi.fn();
+      const warn = vi.fn();
+      log.registerSink({ ...quietSink, captureException, error, warn });
+      const handler = buildIdleWorkHandler(makeLLM());
+
+      for (let tick = 1; tick <= 5; tick++) {
+        await runExport(handler, projectPath, `idle-readonly-${tick}`);
+      }
+      expect(write.attempts).toBe(3);
+      expect(captureException).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("read-only filesystem"),
+      );
+      expect(existsSync(join(projectPath, "AGENTS.md"))).toBe(false);
+
+      await runExport(handler, writablePath);
+      expect(existsSync(join(writablePath, LORE_FILE))).toBe(true);
+
+      write.code = null;
+      await runExport(buildIdleWorkHandler(makeLLM()), projectPath);
+      expect(existsSync(join(projectPath, LORE_FILE))).toBe(true);
+    });
+
+    test.each([null, "EIO"])(
+      "starts a fresh EROFS streak after an intervening export (%s)",
+      async (interruption) => {
+        const projectPath = makeProjectDir();
+        seedKnowledge(projectPath, "Initial entry");
+        const write = await failWrite(join(projectPath, LORE_FILE));
+        const captureException = vi.fn();
+        log.registerSink({ ...quietSink, captureException });
+        const handler = buildIdleWorkHandler(makeLLM());
+
+        await runExport(handler, projectPath);
+        await runExport(handler, projectPath);
+        write.code = interruption;
+        await runExport(handler, projectPath);
+        expect(captureException).toHaveBeenCalledTimes(interruption ? 1 : 0);
+        expect(existsSync(join(projectPath, LORE_FILE))).toBe(!interruption);
+
+        seedKnowledge(projectPath, "New entry that changes the export");
+        write.code = "EROFS";
+        for (let tick = 0; tick < 4; tick++) {
+          await runExport(handler, projectPath);
+        }
+        expect(write.attempts).toBe(6);
+        expect(captureException).toHaveBeenCalledTimes(interruption ? 1 : 0);
+      },
+    );
+
+    test("exports to a replacement checkout at the same path", async () => {
+      const parent = makeProjectDir();
+      const projectPath = makeProjectDir();
+      const replacement = makeProjectDir();
+      const lorePath = join(projectPath, LORE_FILE);
+      seedKnowledge(projectPath, "Read-only checkout");
+      const write = await failWrite(lorePath);
+      const handler = buildIdleWorkHandler(makeLLM());
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await runExport(handler, projectPath);
+      }
+
+      renameSync(projectPath, join(parent, "old-checkout"));
+      renameSync(replacement, projectPath);
+      write.code = null;
+      seedKnowledge(projectPath, "Replacement checkout");
+      await runExport(handler, projectPath);
+
+      expect(write.attempts).toBe(4);
+      expect(readFileSync(lorePath, "utf8")).toContain("Replacement checkout");
+      expect(readFileSync(join(projectPath, "AGENTS.md"), "utf8")).toContain(
+        "[`.lore.md`](.lore.md)",
+      );
+    });
+
+    test("does not write cached content or its pointer in an empty replacement checkout", async () => {
+      const parent = makeProjectDir();
+      const projectPath = makeProjectDir();
+      const replacement = makeProjectDir();
+      const lorePath = join(projectPath, LORE_FILE);
+      const handler = buildIdleWorkHandler(makeLLM());
+      seedKnowledge(projectPath, "Cached entry");
+      await runExport(handler, projectPath);
+      expect(existsSync(lorePath)).toBe(true);
+
+      const extra = seedKnowledge(projectPath, "Extra entry");
+      const write = await failWrite(lorePath);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await runExport(handler, projectPath);
+      }
+      expect(write.attempts).toBe(3);
+      ltm.remove(extra);
+
+      renameSync(projectPath, join(parent, "old-checkout"));
+      renameSync(replacement, projectPath);
+      write.code = null;
+      await runExport(handler, projectPath);
+
+      expect(existsSync(lorePath)).toBe(false);
+      expect(existsSync(join(projectPath, "AGENTS.md"))).toBe(false);
+    });
+
+    test("retries an in-place repair after the read-only pause expires", async () => {
+      const projectPath = makeProjectDir();
+      const lorePath = join(projectPath, LORE_FILE);
+      const handler = buildIdleWorkHandler(makeLLM());
+      seedKnowledge(projectPath, "Entry awaiting a writable mount");
+      const write = await failWrite(lorePath);
+      for (let attempt = 0; attempt < 3; attempt++)
+        await runExport(handler, projectPath);
+
+      write.code = null;
+      await runExport(handler, projectPath);
+      expect(write.attempts).toBe(3);
+
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockReturnValue(performance.now() + 5 * 60_000);
+      try {
+        await runExport(handler, projectPath);
+      } finally {
+        clock.mockRestore();
+      }
+      expect(write.attempts).toBe(4);
+      expect(existsSync(lorePath)).toBe(true);
+    });
+
+    test("retries when the knowledge file is replaced inside the same checkout", async () => {
+      const projectPath = makeProjectDir();
+      const lorePath = join(projectPath, LORE_FILE);
+      const handler = buildIdleWorkHandler(makeLLM());
+      seedKnowledge(projectPath, "Entry for a replaced knowledge file");
+      writeFileSync(lorePath, "Old file");
+      const write = await failWrite(lorePath);
+      for (let attempt = 0; attempt < 3; attempt++)
+        await runExport(handler, projectPath);
+
+      renameSync(lorePath, join(projectPath, "old.md"));
+      await runExport(handler, projectPath);
+      expect(write.attempts).toBe(4);
+    });
+
+    test.each([false, true])(
+      "does not assign a racing failure to either checkout (restore original: %s)",
+      async (restoreOriginal) => {
+        const parent = makeProjectDir();
+        const projectPath = makeProjectDir();
+        const replacement = makeProjectDir();
+        const handler = buildIdleWorkHandler(makeLLM());
+        seedKnowledge(projectPath, "Entry for a replaced checkout");
+        const swap = vi.fn<() => void>().mockImplementationOnce(() => {
+          renameSync(projectPath, join(parent, "old-checkout"));
+          renameSync(replacement, projectPath);
+        });
+        const write = await failWrite(join(projectPath, LORE_FILE), swap);
+
+        await runExport(handler, projectPath);
+        if (restoreOriginal) {
+          renameSync(projectPath, replacement);
+          renameSync(join(parent, "old-checkout"), projectPath);
+        }
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await runExport(handler, projectPath);
+        }
+        expect(write.attempts).toBe(4);
+      },
+    );
+
+    test.each(["directory", "dangling link"])(
+      "does not publish a pointer to a cached %s",
+      async (kind) => {
+        const projectPath = makeProjectDir();
+        const lorePath = join(projectPath, LORE_FILE);
+        const agentsPath = join(projectPath, "AGENTS.md");
+        const missing = join(projectPath, "missing.md");
+        const handler = buildIdleWorkHandler(makeLLM());
+        seedKnowledge(projectPath, "Cached entry");
+        await runExport(handler, projectPath);
+        rmSync(agentsPath);
+        rmSync(lorePath);
+        if (kind === "directory") mkdirSync(lorePath);
+        else symlinkSync(missing, lorePath, "file");
+
+        await runExport(handler, projectPath);
+
+        expect(existsSync(missing)).toBe(false);
+        expect(existsSync(agentsPath)).toBe(false);
+      },
+    );
+
+    test("publishes a pointer to existing manual edits without changing the file", async () => {
+      const projectPath = makeProjectDir();
+      const lorePath = join(projectPath, LORE_FILE);
+      const agentsPath = join(projectPath, "AGENTS.md");
+      const handler = buildIdleWorkHandler(makeLLM());
+      seedKnowledge(projectPath, "Cached entry");
+      await runExport(handler, projectPath);
+      rmSync(agentsPath);
+      const manual = "# Manual project notes\n";
+      writeFileSync(lorePath, manual);
+
+      await runExport(handler, projectPath);
+
+      expect(readFileSync(lorePath, "utf8")).toBe(manual);
+      expect(readFileSync(agentsPath, "utf8")).toContain(
+        "[`.lore.md`](.lore.md)",
+      );
+    });
+
+    test("does not recreate a missing checkout just to publish a pointer", async () => {
+      const parent = makeProjectDir();
+      const projectPath = makeProjectDir();
+      const handler = buildIdleWorkHandler(makeLLM());
+      seedKnowledge(projectPath, "Entry for a disappearing checkout");
+      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+      vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+        if (path === join(projectPath, LORE_FILE)) {
+          renameSync(projectPath, join(parent, "old-checkout"));
+        }
+        fs.writeFileSync(path, data, options);
+      });
+
+      await runExport(handler, projectPath);
+
+      expect(existsSync(projectPath)).toBe(false);
+    });
+
+    test("reports a pointer write even when its path matches the knowledge file", async () => {
+      const projectPath = makeProjectDir();
+      const lorePath = join(projectPath, LORE_FILE);
+      const handler = buildIdleWorkHandler(makeLLM());
+      seedKnowledge(projectPath, "Already exported entry");
+      await runExport(handler, projectPath);
+      expect(existsSync(lorePath)).toBe(true);
+
+      writeFileSync(
+        join(projectPath, ".lore.json"),
+        JSON.stringify({ agentsFile: { path: "./.lore.md" } }),
+      );
+      try {
+        await load(projectPath);
+        const write = await failWrite(lorePath);
+        const captureException = vi.fn();
+        const warn = vi.fn();
+        log.registerSink({ ...quietSink, captureException, warn });
+
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await runExport(handler, projectPath);
+        }
+        expect(write.attempts).toBe(4);
+        expect(captureException).toHaveBeenCalledTimes(4);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        await load(process.cwd());
+      }
+    });
+
+    test("keeps reporting EROFS on the separate agents file", async () => {
+      const projectPath = makeProjectDir();
+      seedKnowledge(projectPath, "Entry for a read-only agents file");
+      const write = await failWrite(join(projectPath, "AGENTS.md"));
+      const captureException = vi.fn();
+      log.registerSink({ ...quietSink, captureException });
+      const handler = buildIdleWorkHandler(makeLLM());
+
+      for (let tick = 0; tick < 4; tick++) {
+        await runExport(handler, projectPath);
+      }
+      expect(write.attempts).toBe(4);
+      expect(captureException).toHaveBeenCalledTimes(4);
+      expect(existsSync(join(projectPath, LORE_FILE))).toBe(true);
+    });
+  });
+
+  test("auto: a Claude Code session writes CLAUDE.md without changing AGENTS.md", async () => {
     const llm = makeLLM();
     const handler = buildIdleWorkHandler(llm);
     const projectPath = makeProjectDir();
@@ -1016,17 +1364,10 @@ describe("buildIdleWorkHandler", () => {
     );
     const agentsPath = join(projectPath, "AGENTS.md");
     expect(existsSync(agentsPath)).toBe(true);
-    // Add hand-written content OUTSIDE the managed markers — must be preserved
-    // when the section is later stripped on the target flip.
-    const USER_LINE = "# Hand-written heading kept across the flip";
-    writeFileSync(
-      agentsPath,
-      `${USER_LINE}\n\n${readFileSync(agentsPath, "utf8")}`,
-      "utf8",
-    );
+    const agentsBefore = `# Hand-written heading\n\n${readFileSync(agentsPath, "utf8")}`;
+    writeFileSync(agentsPath, agentsBefore, "utf8");
 
-    // Phase 2: a Claude Code session (Tier-1 CC header) → "auto" resolves to
-    // CLAUDE.md, and the stale AGENTS.md managed section is stripped.
+    // Phase 2: a Claude Code session selects CLAUDE.md only.
     await handler(
       "idle-auto-cc",
       makeSessionState({
@@ -1043,12 +1384,7 @@ describe("buildIdleWorkHandler", () => {
     expect(readFileSync(claudePath, "utf8")).toContain(
       "For long-term knowledge entries managed by",
     );
-    // AGENTS.md still exists (user content preserved) but its lore section is gone.
-    const agentsAfter = readFileSync(agentsPath, "utf8");
-    expect(agentsAfter).toContain(USER_LINE);
-    expect(agentsAfter).not.toContain(
-      "For long-term knowledge entries managed by",
-    );
+    expect(readFileSync(agentsPath, "utf8")).toBe(agentsBefore);
   });
 
   test("runs consolidation when a category is over threshold, then the cooldown skips the next tick", async () => {
