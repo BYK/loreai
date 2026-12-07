@@ -840,6 +840,8 @@ type SessionState = {
   maxSeenMessageCount: number;
   /** True once raw history left the caller's view: a compressed turn shipped the distilled prefix, the host front-trimmed, or restored from persisted Layer >= 1 */
   priorPrefixShipped: boolean;
+  /** Earliest raw message this gradient ever dropped from its own output — its absence from a later replay means that history is gone */
+  evictedMessageId: string | null;
   /** Number of messages in the most recent transform() output */
   lastTransformedCount: number;
   /** Layer used by the most recent transform() call — sticky-layer guard */
@@ -1005,6 +1007,7 @@ function makeSessionState(): SessionState {
     lastKnownMessageCount: 0,
     maxSeenMessageCount: 0,
     priorPrefixShipped: false,
+    evictedMessageId: null,
     lastTransformedCount: 0,
     lastLayer: 0,
     maxSustainedLayer: 0,
@@ -1093,6 +1096,7 @@ function getSessionState(sessionID: string): SessionState {
       // (NULL) fall back to the sent count, the pre-v109 approximation.
       state.maxSeenMessageCount =
         persisted.maxSeenMessageCount ?? persisted.lastKnownMessageCount;
+      state.evictedMessageId = persisted.evictedMessageId;
       state.lastTurnAt = persisted.lastTurnAt;
       // Don't restore consecutiveBusts from DB — it's a short-term rolling
       // signal that must rebuild from live API responses in the current process.
@@ -2084,6 +2088,7 @@ export function saveGradientState(sessionID: string): void {
     lastKnownInput: state.lastKnownInput,
     lastKnownMessageCount: state.lastKnownMessageCount,
     maxSeenMessageCount: state.maxSeenMessageCount,
+    evictedMessageId: state.evictedMessageId,
     lastTurnAt: state.lastTurnAt,
     // Repurpose the dead dynamicContextCap column (v24, always 0 now)
     // to persist consecutiveBusts — avoids a new DB migration.
@@ -3105,18 +3110,22 @@ export function resetRawWindowCache(sessionID?: string) {
 }
 
 /**
- * True when the session previously shipped the distilled prefix or observed a
- * larger raw history (host-side front-trimming) — i.e. raw content has been
- * lost from the caller's view and the prefix must ship to cover it.
+ * True when the session previously shipped the distilled prefix, observed a
+ * larger raw history (host-side front-trimming), or this replay no longer
+ * holds the earliest message Lore evicted — i.e. raw content has been lost
+ * from the caller's view and the prefix must ship to cover it.
  */
 function priorEvictionSeen(
   sessState: SessionState,
   totalRawSeen: number,
+  messages: MessageWithParts[],
 ): boolean {
   return (
     sessState.priorPrefixShipped ||
     sessState.lastWindowMessageIDs.has("lore-distilled-user") ||
-    totalRawSeen < sessState.maxSeenMessageCount
+    totalRawSeen < sessState.maxSeenMessageCount ||
+    (sessState.evictedMessageId !== null &&
+      !messages.some((m) => m.info.id === sessState.evictedMessageId))
   );
 }
 
@@ -3181,7 +3190,7 @@ function tryFitStable(input: {
       input.prefix.length > 0 &&
       (pinnedIdx > 0 ||
         (input.sourceWindow?.offset ?? 0) > 0 ||
-        priorEvictionSeen(input.sessState, totalRawSeen))
+        priorEvictionSeen(input.sessState, totalRawSeen, input.messages))
     ) {
       while (
         adjustedPinnedIdx < input.messages.length &&
@@ -3236,7 +3245,7 @@ function tryFitStable(input: {
       const evictedAny =
         adjustedPinnedIdx > 0 ||
         (input.sourceWindow?.offset ?? 0) > 0 ||
-        priorEvictionSeen(input.sessState, totalRawSeen);
+        priorEvictionSeen(input.sessState, totalRawSeen, input.messages);
       const effectivePrefix = evictedAny ? input.prefix : [];
       const effectivePrefixTokens = evictedAny ? input.prefixTokens : 0;
       const total = effectivePrefixTokens + pinnedTokens;
@@ -3270,7 +3279,11 @@ function tryFitStable(input: {
   // take over when even the current turn doesn't fit the full rawBudget.
   const totalRawSeen =
     input.messages.length + (input.sourceWindow?.offset ?? 0);
-  const priorEvicted = priorEvictionSeen(input.sessState, totalRawSeen);
+  const priorEvicted = priorEvictionSeen(
+    input.sessState,
+    totalRawSeen,
+    input.messages,
+  );
   const result = tryFit({
     sourceWindow: input.sourceWindow,
     messages: input.messages,
@@ -3748,7 +3761,7 @@ function transformInner(input: {
   // When the cache just went cold (onIdleResume fired), skip layer 0 full-raw
   // passthrough and use a tighter raw budget ONLY if the session was already in
   // gradient mode (effectiveMinLayer >= 1) or the raw body exceeds the post-idle
-  // raw budget / fails Layer-0 passthrough. A small Layer-0 session whose full
+  // raw budget / the window's API or quality limit. A small Layer-0 session whose full
   // raw body already fits the tight post-idle budget stays at Layer 0 — forcing
   // Layer 1 when tryFit would evict 0 messages permanently latches the session
   // out of Layer 0 via maxSustainedLayer for no cold-write savings.
@@ -3760,9 +3773,12 @@ function transformInner(input: {
       (s, m) => s + estimateMessage(m),
       input.sourceWindow?.omittedTokens ?? 0,
     );
+    // A miss on the cost cap alone is left to the tier gate's cost decision
+    // below: when the body fits the post-idle budget, Layer 1 would evict
+    // nothing and forcing it would only latch maxSustainedLayer.
     const needsPostIdleCompact =
       effectiveMinLayer >= 1 ||
-      !layer0Passes(layer0Input, layer0Ceiling, maxInput) ||
+      !layer0Passes(layer0Input, maxInput, maxInput) ||
       rawBodyTokens > postIdleRawBudget;
     if (needsPostIdleCompact) {
       effectiveMinLayer = Math.max(effectiveMinLayer, 1) as SafetyLayer;
@@ -4098,7 +4114,11 @@ function transformInner(input: {
       sessState.distilledBudgetHighWater = 0;
       const totalRawSeen =
         dedupMessages.length + (input.sourceWindow?.offset ?? 0);
-      const priorEvicted = priorEvictionSeen(sessState, totalRawSeen);
+      const priorEvicted = priorEvictionSeen(
+        sessState,
+        totalRawSeen,
+        dedupMessages,
+      );
       result = tryFit({
         sourceWindow: input.sourceWindow,
         messages: dedupMessages,
@@ -4352,10 +4372,17 @@ function transformWithCounts(input: {
     state.lastLayer = result.layer;
     const totalRawSeen =
       input.messages.length + (input.sourceWindow?.offset ?? 0);
+    const windowIDs = new Set(result.messages.map((m) => m.info.id));
     // A host front-trim loses raw history for good; latch it like a shipped
     // prefix because the watermark comparison forgets once the count regrows.
     if (result.distilledTokens > 0 || totalRawSeen < state.maxSeenMessageCount)
       state.priorPrefixShipped = true;
+    // Remember where Lore's own eviction first started: a later replay that
+    // still holds it (e.g. after a restart onto a larger window) kept that
+    // history, one without it lost it. Set once so that loss stays visible.
+    const dropped = input.messages.find((m) => !windowIDs.has(m.info.id));
+    if (dropped && state.evictedMessageId === null)
+      state.evictedMessageId = dropped.info.id;
     state.maxSeenMessageCount = Math.max(
       state.maxSeenMessageCount,
       totalRawSeen,
@@ -4370,7 +4397,7 @@ function transformWithCounts(input: {
     ) {
       state.maxSustainedLayer = result.layer;
     }
-    state.lastWindowMessageIDs = new Set(result.messages.map((m) => m.info.id));
+    state.lastWindowMessageIDs = windowIDs;
 
     // Source the shared cache-economics compressed size from the ACTUAL rebuilt
     // window (issue #881), lifted onto the same INPUT scale as cacheSizeFull
