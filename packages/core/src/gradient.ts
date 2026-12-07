@@ -840,8 +840,8 @@ type SessionState = {
   maxSeenMessageCount: number;
   /** True once raw history left the caller's view: a compressed turn shipped the distilled prefix, the host front-trimmed, or restored from persisted Layer >= 1 */
   priorPrefixShipped: boolean;
-  /** Earliest raw message this gradient ever dropped from its own output — its absence from a later replay means that history is gone */
-  evictedMessageId: string | null;
+  /** First raw message this gradient ever saw for the session — its absence from a later replay means history before it is gone */
+  anchorMessageId: string | null;
   /** Number of messages in the most recent transform() output */
   lastTransformedCount: number;
   /** Layer used by the most recent transform() call — sticky-layer guard */
@@ -1007,7 +1007,7 @@ function makeSessionState(): SessionState {
     lastKnownMessageCount: 0,
     maxSeenMessageCount: 0,
     priorPrefixShipped: false,
-    evictedMessageId: null,
+    anchorMessageId: null,
     lastTransformedCount: 0,
     lastLayer: 0,
     maxSustainedLayer: 0,
@@ -1096,7 +1096,7 @@ function getSessionState(sessionID: string): SessionState {
       // (NULL) fall back to the sent count, the pre-v109 approximation.
       state.maxSeenMessageCount =
         persisted.maxSeenMessageCount ?? persisted.lastKnownMessageCount;
-      state.evictedMessageId = persisted.evictedMessageId;
+      state.anchorMessageId = persisted.anchorMessageId;
       state.lastTurnAt = persisted.lastTurnAt;
       // Don't restore consecutiveBusts from DB — it's a short-term rolling
       // signal that must rebuild from live API responses in the current process.
@@ -2088,7 +2088,7 @@ export function saveGradientState(sessionID: string): void {
     lastKnownInput: state.lastKnownInput,
     lastKnownMessageCount: state.lastKnownMessageCount,
     maxSeenMessageCount: state.maxSeenMessageCount,
-    evictedMessageId: state.evictedMessageId,
+    anchorMessageId: state.anchorMessageId,
     lastTurnAt: state.lastTurnAt,
     // Repurpose the dead dynamicContextCap column (v24, always 0 now)
     // to persist consecutiveBusts — avoids a new DB migration.
@@ -3112,8 +3112,9 @@ export function resetRawWindowCache(sessionID?: string) {
 /**
  * True when the session previously shipped the distilled prefix, observed a
  * larger raw history (host-side front-trimming), or this replay no longer
- * holds the earliest message Lore evicted — i.e. raw content has been lost
- * from the caller's view and the prefix must ship to cover it.
+ * holds the first raw message ever seen — i.e. raw content has been lost
+ * from the caller's view and the prefix must ship to cover it. The anchor
+ * check catches front-trims hidden by appends that keep the count level.
  */
 function priorEvictionSeen(
   sessState: SessionState,
@@ -3124,8 +3125,8 @@ function priorEvictionSeen(
     sessState.priorPrefixShipped ||
     sessState.lastWindowMessageIDs.has("lore-distilled-user") ||
     totalRawSeen < sessState.maxSeenMessageCount ||
-    (sessState.evictedMessageId !== null &&
-      !messages.some((m) => m.info.id === sessState.evictedMessageId))
+    (sessState.anchorMessageId !== null &&
+      !messages.some((m) => m.info.id === sessState.anchorMessageId))
   );
 }
 
@@ -4377,12 +4378,12 @@ function transformWithCounts(input: {
     // prefix because the watermark comparison forgets once the count regrows.
     if (result.distilledTokens > 0 || totalRawSeen < state.maxSeenMessageCount)
       state.priorPrefixShipped = true;
-    // Remember where Lore's own eviction first started: a later replay that
-    // still holds it (e.g. after a restart onto a larger window) kept that
-    // history, one without it lost it. Set once so that loss stays visible.
-    const dropped = input.messages.find((m) => !windowIDs.has(m.info.id));
-    if (dropped && state.evictedMessageId === null)
-      state.evictedMessageId = dropped.info.id;
+    // Remember the first raw message ever seen: a later replay that still
+    // holds it kept the history (e.g. after a restart onto a larger window),
+    // one without it lost the history before it — even when appends keep the
+    // count level. Set once so that loss stays visible.
+    if (state.anchorMessageId === null && input.messages[0])
+      state.anchorMessageId = input.messages[0].info.id;
     state.maxSeenMessageCount = Math.max(
       state.maxSeenMessageCount,
       totalRawSeen,
