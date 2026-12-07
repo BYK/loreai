@@ -2275,6 +2275,10 @@ describe("gradient — distilled-prefix front-bust (spurious Layer 4 + thrash)",
       sessionID: SID,
     });
     expect(r2.layer).toBeGreaterThanOrEqual(1);
+    expect(r2.distilledTokens).toBeGreaterThan(0);
+    expect(
+      r2.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(true);
   });
 });
 
@@ -2443,10 +2447,11 @@ describe("gradient — usable/overhead oscillation (Bug 1)", () => {
       setModelLimits({ context: 100_000, output: 4_000 });
       calibrate(0);
       // ~15K-token prefix: fits turn-1 budget (distilledBudget 24K) but exceeds
-      // the dipped turn-2 budget (10K). Small raw so the pin leaves headroom.
+      // the dipped turn-2 budget (10K). Enough raw messages so post-idle
+      // compaction is needed and the raw window pins with headroom.
       seed(10, 4_500);
       const conv = [
-        ...Array.from({ length: 20 }, (_, i) =>
+        ...Array.from({ length: 48 }, (_, i) =>
           makeMsg(
             `h-${i}`,
             i % 2 === 0 ? "user" : "assistant",
@@ -3642,6 +3647,921 @@ describe("onIdleResume", () => {
     expect(state?.postIdleCompact).toBe(true);
     expect(state?.cameOutOfIdle).toBe(true);
   });
+
+  test("postIdleCompact does NOT latch a small Layer-0 session into Layer 1 when raw body fits post-idle budget", () => {
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+
+    const messages = [
+      makeMsg("small-u1", "user", "First question", SID),
+      makeMsg("small-a1", "assistant", "First answer", SID),
+      makeMsg("small-u2", "user", "Follow-up after 10 min break", SID),
+    ];
+
+    setLastTurnAtForTest(SID, Date.now() - 10 * 60_000);
+    const idle = onIdleResume(SID, 5 * 60_000);
+    expect(idle.triggered).toBe(true);
+    expect(inspectSessionState(SID)?.postIdleCompact).toBe(true);
+
+    const r1 = transform({ messages, projectPath: PROJECT, sessionID: SID });
+    expect(r1.layer).toBe(0);
+    expect(r1.distilledTokens).toBe(0);
+    expect(r1.messages).toBe(messages);
+    expect(inspectSessionState(SID)?.postIdleCompact).toBe(false);
+
+    // Subsequent turn also stays at Layer 0 (maxSustainedLayer was not ratcheted).
+    const r2 = transform({
+      messages: [
+        ...messages,
+        makeMsg("small-a2", "assistant", "Second answer", SID),
+        makeMsg("small-u3", "user", "Third question", SID),
+      ],
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(r2.layer).toBe(0);
+
+    // Post-idle resume on a CALIBRATED Layer-0 session whose real API token
+    // count is ~1.68x higher than chars/3: when raw messages still fit
+    // postIdleRawBudget on the chars/3 scale, it must NOT be latched into
+    // Layer 1 by a scale mismatch between expectedInput and postIdleRawBudget.
+    // Set context=10_000, output=2_000 -> usable=8_000, bodyUsable=4_761,
+    // postIdleRawBudget=952 (chars/3). Give ~600 chars/3 tokens of messages,
+    // but calibrate with 1_200 real API tokens (> 952).
+    setModelLimits({ context: 10_000, output: 2_000 });
+    const calibratedMsgs = [
+      makeMsg("cal-u1", "user", "a".repeat(900), SID),
+      makeMsg("cal-a1", "assistant", "b".repeat(900), SID),
+    ];
+    const rCal0 = transform({
+      messages: calibratedMsgs,
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(rCal0.layer).toBe(0);
+    calibrate(1_200, SID, calibratedMsgs.length); // 1,200 real API tokens > 952 postIdleRawBudget
+
+    setLastTurnAtForTest(SID, Date.now() - 10 * 60_000);
+    onIdleResume(SID, 5 * 60_000);
+    const rCalIdle = transform({
+      messages: [
+        ...calibratedMsgs,
+        makeMsg("cal-u2", "user", "short follow-up", SID),
+      ],
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(rCalIdle.layer).toBe(0);
+  });
+
+  test.each([0, 1])(
+    "postIdleCompact at the cost cap + %i token keeps Layer 0 when Layer 1 would evict nothing",
+    (overCap) => {
+      const SID = `idle-cost-cap-sess-${overCap}`;
+      const CAP = 50_000;
+      resetCalibration(SID);
+      setModelLimits({ context: 200_000, output: 4_000 });
+      setCachePricing(6.25 / 1_000_000, 0.5 / 1_000_000);
+      setMaxLayer0Tokens(CAP);
+      try {
+        calibrate(0);
+
+        const messages = [
+          makeMsg("cc-u1", "user", "First question", SID),
+          makeMsg("cc-a1", "assistant", "First answer", SID),
+          makeMsg("cc-u2", "user", "Follow-up", SID),
+        ];
+        const r0 = transform({
+          messages,
+          projectPath: PROJECT,
+          sessionID: SID,
+        });
+        expect(r0.layer).toBe(0);
+        // No new messages on resume, so the calibrated estimate is exactly this.
+        calibrate(CAP + overCap, SID, messages.length);
+
+        setLastTurnAtForTest(SID, Date.now() - 10 * 60_000);
+        expect(onIdleResume(SID, 5 * 60_000).triggered).toBe(true);
+        // The tiny body fits the post-idle refill target, so Layer 1 would
+        // evict nothing and only latch maxSustainedLayer; the cost decision
+        // keeps Layer 0.
+        const r = transform({ messages, projectPath: PROJECT, sessionID: SID });
+        expect(r.layer).toBe(0);
+        expect(r.messages).toBe(messages);
+      } finally {
+        setMaxLayer0Tokens(0);
+        setCachePricing(0, 0);
+      }
+    },
+  );
+
+  test("forced Layer 1 omits redundant distilled prefix when tryFit evicts 0 raw messages (cutoff === 0)", () => {
+    const pid = ensureProject("/test/no-evict-prefix-suppression");
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Redundant summary of raw messages still in window",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+
+    const messages = [
+      makeMsg("ne-u1", "user", "Hello", SID),
+      makeMsg("ne-a1", "assistant", "Hi there", SID),
+      makeMsg("ne-u2", "user", "What next?", SID),
+    ];
+
+    setForceMinLayer(1, SID);
+    const r1 = transform({
+      messages,
+      projectPath: "/test/no-evict-prefix-suppression",
+      sessionID: SID,
+    });
+    expect(r1.layer).toBe(1);
+    expect(r1.distilledTokens).toBe(0);
+    expect(
+      r1.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+    expect(r1.messages.map((m) => m.info.id)).toEqual([
+      "ne-u1",
+      "ne-a1",
+      "ne-u2",
+    ]);
+
+    // Pinned-window hit on the next turn also omits the prefix while 0 messages
+    // are evicted and keeps pinnedRawCount equal to the raw message count.
+    const r2 = transform({
+      messages: [
+        ...messages,
+        makeMsg("ne-a2", "assistant", "Next answer", SID),
+        makeMsg("ne-u3", "user", "Continue", SID),
+      ],
+      projectPath: "/test/no-evict-prefix-suppression",
+      sessionID: SID,
+    });
+    expect(r2.layer).toBe(1);
+    expect(r2.distilledTokens).toBe(0);
+    expect(
+      r2.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+    expect(r2.messages.length).toBe(5);
+
+    // Restart after a zero-eviction Layer-1 turn: persisted bustRateEMA === 0
+    // records that the prefix was NOT shipped, so restoring lastLayer = 1 does
+    // not flip priorPrefixShipped to true and duplicate the prefix on resume.
+    calibrate(500, SID, 5);
+    setLastTurnAtForTest(SID, Date.now());
+    saveGradientState(SID);
+    evictSession(SID);
+
+    const r2Restart = transform({
+      messages: [
+        ...messages,
+        makeMsg("ne-a2", "assistant", "Next answer", SID),
+        makeMsg("ne-u3", "user", "Continue", SID),
+      ],
+      projectPath: "/test/no-evict-prefix-suppression",
+      sessionID: SID,
+    });
+    expect(r2Restart.layer).toBe(1);
+    expect(r2Restart.distilledTokens).toBe(0);
+    expect(
+      r2Restart.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+
+    // Host front-trimming: if the host drops older messages so the input array
+    // shrinks below maxSeenMessageCount (even without setting sourceWindow.offset
+    // and with cutoff === 0 on the remaining slice), the distilled prefix IS
+    // injected so the summarized history is not lost.
+    const r3 = transform({
+      messages: [
+        makeMsg("ne-u2", "user", "What next?", SID),
+        makeMsg("ne-a2", "assistant", "Next answer", SID),
+        makeMsg("ne-u3", "user", "Continue", SID),
+      ],
+      projectPath: "/test/no-evict-prefix-suppression",
+      sessionID: SID,
+    });
+    expect(r3.layer).toBe(1);
+    expect(r3.distilledTokens).toBeGreaterThan(0);
+    expect(
+      r3.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(true);
+
+    // Post-restart host front-trimming: if the process restarts (evictSession)
+    // and the host sends a front-trimmed slice whose length (4) is ABOVE the
+    // persisted compressed count (lastKnownMessageCount = 2) yet fits rawBudget
+    // (cutoff === 0), the restored compressed state still preserves the
+    // distilled prefix on the first post-restart turn.
+    calibrate(1_000, SID, 2); // persisted compressed count = 2
+    setLastTurnAtForTest(SID, Date.now());
+    saveGradientState(SID);
+    evictSession(SID);
+
+    const r4 = transform({
+      messages: [
+        makeMsg("ne-u2", "user", "What next?", SID),
+        makeMsg("ne-a2", "assistant", "Next answer", SID),
+        makeMsg("ne-u3", "user", "Continue", SID),
+        makeMsg("ne-a3", "assistant", "Done", SID),
+      ],
+      projectPath: "/test/no-evict-prefix-suppression",
+      sessionID: SID,
+    });
+    expect(r4.layer).toBe(1);
+    expect(r4.distilledTokens).toBeGreaterThan(0);
+    expect(
+      r4.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(true);
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test("over-budget prefix with nothing evicted: stage trim plus omission keeps Layer 1 and ships no prefix", () => {
+    // Own session: a cold prefix cache and zero distilled-budget high-water,
+    // so the live over-budget summary is what the fit actually sees. The
+    // stage-level trim empties this single oversized row before the fit, so
+    // this covers trim plus omission, not tryFitStable's own budget guard.
+    const SID = "over-budget-prefix-sess";
+    const PROJECT = "/test/over-budget-prefix";
+    const pid = ensureProject(PROJECT);
+    resetCalibration(SID);
+    setModelLimits({ context: 10_000, output: 2_000 });
+    calibrate(0);
+    setForceMinLayer(1, SID);
+
+    const summary = "- Over-budget summary: " + "z".repeat(9_000);
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        summary,
+        "[]",
+        0,
+        3_000,
+        0,
+        Date.now(),
+      );
+
+    const messages = [
+      makeMsg("ob-u1", "user", "Hello", SID),
+      makeMsg("ob-a1", "assistant", "Hi there", SID),
+      makeMsg("ob-u2", "user", "What next?", SID),
+    ];
+    const r = transform({ messages, projectPath: PROJECT, sessionID: SID });
+
+    // The rendered prefix carries at least the summary text, so this lower
+    // bound proves the fixture exceeds the distilled budget.
+    expect(
+      estimateMessages([makeMsg("ob-probe", "user", summary, SID)]),
+    ).toBeGreaterThan(r.distilledBudget);
+    expect(r.layer).toBe(1);
+    expect(r.distilledTokens).toBe(0);
+    expect(r.messages.map((m) => m.info.id)).toEqual(
+      messages.map((m) => m.info.id),
+    );
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test("post-restart front-trimmed replay longer than the persisted sent count still ships a newly available summary", () => {
+    // Own session: the describe-level SID carries a persisted prior-prefix flag
+    // from the previous test, which would ship the summary without the watermark.
+    // Lore drops nothing before the restart, so only the persisted raw
+    // high-water count (v109) can reveal the host's later front-trim.
+    const SID = "maxseen-summary-sess";
+    const pid = ensureProject("/test/maxseen-summary-emit");
+    resetCalibration(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+    setForceMinLayer(1, SID);
+
+    const full = Array.from({ length: 9 }, (_, i) =>
+      makeMsg(`ms-${i}`, i % 2 === 0 ? "user" : "assistant", `turn ${i}`, SID),
+    );
+    const ids = (ms: { info: { id: string } }[]) => ms.map((m) => m.info.id);
+
+    // Turn 1: 5 messages fit raw; its response calibrates the sent count (5).
+    const r1 = transform({
+      messages: full.slice(0, 5),
+      projectPath: "/test/maxseen-summary-emit",
+      sessionID: SID,
+    });
+    expect(r1.layer).toBe(1);
+    expect(ids(r1.messages)).toEqual(ids(full.slice(0, 5)));
+    calibrate(1_000, SID, r1.messages.length);
+
+    // Turn 2: all 9 messages fit raw; the process restarts before its response
+    // calibrates, so the persisted sent count stays 5 under a raw high-water of 9.
+    const r2a = transform({
+      messages: full,
+      projectPath: "/test/maxseen-summary-emit",
+      sessionID: SID,
+    });
+    expect(ids(r2a.messages)).toEqual(ids(full));
+
+    // A summary of the soon-to-be-trimmed turns becomes available, then the
+    // process restarts.
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Newly available summary of the early turns",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+    setLastTurnAtForTest(SID, Date.now());
+    saveGradientState(SID);
+    evictSession(SID);
+
+    // The host front-trims 4 messages and appends 2: 7 raw messages with no
+    // offset — above the persisted sent count (5), below the high-water (9).
+    // The replay fits raw, yet the newly available summary must still ship.
+    const replay = [
+      ...full.slice(4),
+      makeMsg("ms-9", "assistant", "turn 9", SID),
+      makeMsg("ms-10", "user", "turn 10", SID),
+    ];
+    const r2 = transform({
+      messages: replay,
+      projectPath: "/test/maxseen-summary-emit",
+      sessionID: SID,
+    });
+    expect(
+      ids(r2.messages.filter((m) => !m.info.id.startsWith("lore-distilled"))),
+    ).toEqual(ids(replay));
+    expect(r2.distilledTokens).toBeGreaterThan(0);
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test.each([0, 1] as const)("Layer %i trim survives restart", (layer) => {
+    const SID = `trim-latch-sess-${layer}`;
+    const PROJECT = `/test/trim-latch-${layer}`;
+    const pid = ensureProject(PROJECT);
+    resetCalibration(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+    setForceMinLayer(layer, SID);
+
+    const full = Array.from({ length: 8 }, (_, i) =>
+      makeMsg(`tl-${i}`, i % 2 === 0 ? "user" : "assistant", `turn ${i}`, SID),
+    );
+    transform({ messages: full, projectPath: PROJECT, sessionID: SID });
+
+    // Host front-trims 8 -> 4 while no summary exists: nothing can ship yet.
+    const trimmed = transform({
+      messages: full.slice(4),
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(trimmed.layer).toBe(layer);
+    expect(trimmed.distilledTokens).toBe(0);
+
+    // Host appends 4 more, so the raw count is back at the 8-message watermark.
+    const caughtUp = [
+      ...full.slice(4),
+      ...Array.from({ length: 4 }, (_, i) =>
+        makeMsg(
+          `tl-n${i}`,
+          i % 2 === 0 ? "user" : "assistant",
+          `new ${i}`,
+          SID,
+        ),
+      ),
+    ];
+    expect(
+      transform({ messages: caughtUp, projectPath: PROJECT, sessionID: SID })
+        .layer,
+    ).toBe(layer);
+
+    // The summary of the trimmed turns becomes available.
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Summary of the host-trimmed turns",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+    // Cold resume after a restart, before any prefix ever shipped: the earlier
+    // trim must survive in memory and persistence although the raw count caught up.
+    const nextTurn = [...caughtUp, makeMsg("tl-next", "user", "next", SID)];
+    setLastTurnAtForTest(SID, Date.now());
+    saveGradientState(SID);
+    evictSession(SID);
+    setForceMinLayer(1, SID);
+    const resumed = transform({
+      messages: nextTurn,
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(resumed.layer).toBe(1);
+    expect(resumed.distilledTokens).toBeGreaterThan(0);
+    expect(
+      resumed.messages
+        .filter((m) => !m.info.id.startsWith("lore-distilled"))
+        .map((m) => m.info.id),
+    ).toEqual(nextTurn.map((m) => m.info.id));
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test.each(["shortened", "complete"] as const)(
+    "Layer 1 eviction before any summary, then a %s replay after restart",
+    (replayKind) => {
+      const SID = `evict-latch-sess-${replayKind}`;
+      const PROJECT = `/test/evict-latch-${replayKind}`;
+      const pid = ensureProject(PROJECT);
+      resetCalibration(SID);
+      // context=6_000, output=2_000 -> rawBudget=952: the oversized leading pair
+      // cannot fit, so Layer 1 evicts it while no summary exists yet.
+      setModelLimits({ context: 6_000, output: 2_000 });
+      calibrate(0);
+      setForceMinLayer(1, SID);
+
+      const messages = [
+        makeMsg("el-u1", "user", "a".repeat(2_000), SID),
+        makeMsg("el-a1", "assistant", "b".repeat(3_000), SID),
+        makeMsg("el-u2", "user", "What next?", SID),
+      ];
+      const r1 = transform({ messages, projectPath: PROJECT, sessionID: SID });
+      expect(r1.layer).toBe(1);
+      expect(r1.distilledTokens).toBe(0);
+      expect(r1.messages.map((m) => m.info.id)).toEqual(["el-u2"]);
+
+      // The summary of the evicted pair becomes available, then the process restarts.
+      db()
+        .query(
+          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          crypto.randomUUID(),
+          pid,
+          SID,
+          "",
+          "[]",
+          "- Summary of the evicted leading pair",
+          "[]",
+          0,
+          50,
+          0,
+          Date.now(),
+        );
+      setLastTurnAtForTest(SID, Date.now());
+      saveGradientState(SID);
+      evictSession(SID);
+
+      // A larger window after restart fits either replay raw, so only whether
+      // the host still holds the evicted pair decides if the summary ships.
+      setModelLimits({ context: 100_000, output: 4_000 });
+      const added = [
+        makeMsg("el-a2", "assistant", "Keep going.", SID),
+        makeMsg("el-u3", "user", "Continue", SID),
+      ];
+      // Shortened: the survivor plus two new messages — 3 raw messages, equal to
+      // the 3-message watermark, so the count alone cannot reveal the loss.
+      // Complete: the host still holds the evicted pair and replays all of it.
+      const replay =
+        replayKind === "shortened"
+          ? [messages[2], ...added]
+          : [...messages, ...added];
+      const resumed = transform({
+        messages: replay,
+        projectPath: PROJECT,
+        sessionID: SID,
+      });
+      expect(resumed.layer).toBe(1);
+      expect(resumed.distilledTokens > 0).toBe(replayKind === "shortened");
+      expect(
+        resumed.messages
+          .filter((m) => !m.info.id.startsWith("lore-distilled"))
+          .map((m) => m.info.id),
+      ).toEqual(replay.map((m) => m.info.id));
+
+      db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+    },
+  );
+
+  test("a later Lore eviction does not hide an earlier history loss", () => {
+    const SID = "evict-latch-twice-sess";
+    const PROJECT = "/test/evict-latch-twice";
+    const pid = ensureProject(PROJECT);
+    resetCalibration(SID);
+    setModelLimits({ context: 6_000, output: 2_000 }); // rawBudget=952
+    calibrate(0);
+    setForceMinLayer(1, SID);
+
+    // Turn 1: Layer 1 evicts the oversized leading pair; no summary exists.
+    const t1 = [
+      makeMsg("tw-u1", "user", "a".repeat(2_000), SID),
+      makeMsg("tw-a1", "assistant", "b".repeat(3_000), SID),
+      makeMsg("tw-u2", "user", "What next?", SID),
+    ];
+    const r1 = transform({
+      messages: t1,
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(r1.messages.map((m) => m.info.id)).toEqual(["tw-u2"]);
+
+    // Turn 2: the host lost that pair; Lore now evicts a second oversized pair.
+    const t2 = [
+      t1[2],
+      makeMsg("tw-a2", "assistant", "c".repeat(3_000), SID),
+      makeMsg("tw-u3", "user", "And then?", SID),
+    ];
+    const r2 = transform({
+      messages: t2,
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(r2.messages.map((m) => m.info.id)).toEqual(["tw-u3"]);
+    expect(r2.distilledTokens).toBe(0);
+
+    // The summary arrives; restart onto a window that fits the host's replay.
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Summary of the first evicted pair",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+    setLastTurnAtForTest(SID, Date.now());
+    saveGradientState(SID);
+    evictSession(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+
+    // The replay still holds the second evicted pair but not the first, so
+    // the summary of the first must ship.
+    const replay = [...t2, makeMsg("tw-a3", "assistant", "Done", SID)];
+    const resumed = transform({
+      messages: replay,
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(resumed.distilledTokens).toBeGreaterThan(0);
+    expect(
+      resumed.messages
+        .filter((m) => !m.info.id.startsWith("lore-distilled"))
+        .map((m) => m.info.id),
+    ).toEqual(replay.map((m) => m.info.id));
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test.each([
+    ["equal", false],
+    ["equal", true],
+    ["growing", false],
+    ["growing", true],
+  ] as const)(
+    "host trim plus append with a %s count (restart: %s) ships the summary",
+    (countKind, restart) => {
+      const SID = `trim-append-sess-${countKind}-${restart}`;
+      const PROJECT = `/test/trim-append-${countKind}-${restart}`;
+      const pid = ensureProject(PROJECT);
+      resetCalibration(SID);
+      setModelLimits({ context: 100_000, output: 4_000 });
+      calibrate(0);
+      setForceMinLayer(1, SID);
+      db()
+        .query(
+          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          crypto.randomUUID(),
+          pid,
+          SID,
+          "",
+          "[]",
+          "- Summary of u1/a1",
+          "[]",
+          0,
+          50,
+          0,
+          Date.now(),
+        );
+
+      // Turn 1: everything fits, so Layer 1 keeps all raw messages and omits
+      // the summary; no count drop and no Lore eviction is ever recorded.
+      const t1 = [
+        makeMsg("ta-u1", "user", "First question", SID),
+        makeMsg("ta-a1", "assistant", "First answer", SID),
+        makeMsg("ta-u2", "user", "Second question", SID),
+        makeMsg("ta-a2", "assistant", "Second answer", SID),
+        makeMsg("ta-u3", "user", "Third question", SID),
+      ];
+      const r1 = transform({
+        messages: t1,
+        projectPath: PROJECT,
+        sessionID: SID,
+      });
+      expect(r1.layer).toBe(1);
+      expect(r1.distilledTokens).toBe(0);
+
+      if (restart) {
+        setLastTurnAtForTest(SID, Date.now());
+        saveGradientState(SID);
+        evictSession(SID);
+      }
+
+      // Turn 2: the host drops u1/a1 and appends new turns, so the count stays
+      // the same or grows while the summary is the only copy of u1/a1.
+      const added = [
+        makeMsg("ta-a3", "assistant", "Third answer", SID),
+        makeMsg("ta-u4", "user", "Fourth question", SID),
+        ...(countKind === "growing"
+          ? [
+              makeMsg("ta-a4", "assistant", "Fourth answer", SID),
+              makeMsg("ta-u5", "user", "Fifth question", SID),
+            ]
+          : []),
+      ];
+      const replay = [...t1.slice(2), ...added];
+      const r2 = transform({
+        messages: replay,
+        projectPath: PROJECT,
+        sessionID: SID,
+      });
+      expect(r2.layer).toBe(1);
+      expect(r2.distilledTokens).toBeGreaterThan(0);
+      expect(
+        r2.messages
+          .filter((m) => !m.info.id.startsWith("lore-distilled"))
+          .map((m) => m.info.id),
+      ).toEqual(replay.map((m) => m.info.id));
+
+      db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+    },
+  );
+
+  test("assistant-leading history: pinned turn keeps the leading assistant and no prefix when nothing is evicted", () => {
+    const SID = "assistant-leading-sess";
+    const PROJECT = "/test/assistant-leading-pin";
+    const pid = ensureProject(PROJECT);
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Summary of earlier work",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+
+    resetCalibration(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+
+    // Assistant-LEADING raw history (e.g. resumed tool chain): the fresh Layer-1
+    // turn must fit intact with no prefix shipped and nothing dropped.
+    const messages = [
+      makeMsg("al-a1", "assistant", "Working on the first step", SID),
+      makeMsg("al-u1", "user", "ok", SID),
+    ];
+    setForceMinLayer(1, SID);
+    const r1 = transform({ messages, projectPath: PROJECT, sessionID: SID });
+    expect(r1.layer).toBe(1);
+    expect(r1.distilledTokens).toBe(0);
+    expect(
+      r1.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+    expect(r1.messages.map((m) => m.info.id)).toEqual(["al-a1", "al-u1"]);
+
+    // Pinned turn: appending messages must not advance past the leading
+    // assistant just because a prefix exists — nothing was evicted, so the
+    // prefix stays omitted and every raw message survives.
+    const r2 = transform({
+      messages: [
+        ...messages,
+        makeMsg("al-a2", "assistant", "Step two done", SID),
+        makeMsg("al-u2", "user", "continue", SID),
+      ],
+      projectPath: PROJECT,
+      sessionID: SID,
+    });
+    expect(r2.layer).toBe(1);
+    expect(r2.distilledTokens).toBe(0);
+    expect(
+      r2.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+    expect(r2.messages.map((m) => m.info.id)).toEqual([
+      "al-a1",
+      "al-u1",
+      "al-a2",
+      "al-u2",
+    ]);
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test("tool-stripping layers keep the distilled prefix even when cutoff === 0", () => {
+    const SID = "strip-prefix-sess";
+    const PROJECT = "/test/strip-prefix-suppression";
+    const pid = ensureProject(PROJECT);
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Summary of the earlier tool work",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+
+    resetCalibration(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+
+    // 6 old messages so layer 2's protectedTurns (last 2 turns) do not shield
+    // the leading assistant's tool output from stripping.
+    const messages = [
+      makeMsgWithTool(
+        "sp-a1",
+        "assistant",
+        "read_file",
+        '{"path":"src/a.ts"}',
+        "x".repeat(2_000),
+        SID,
+      ),
+      makeMsg("sp-u0", "user", "thanks", SID),
+      makeMsg("sp-a2", "assistant", "working on it", SID),
+      makeMsg("sp-u0b", "user", "and?", SID),
+      makeMsg("sp-a3", "assistant", "still on it", SID),
+      makeMsg("sp-u0c", "user", "go on", SID),
+      makeMsg("sp-u1", "user", "Now summarize", SID),
+    ];
+
+    setForceMinLayer(2, SID);
+    const r = transform({ messages, projectPath: PROJECT, sessionID: SID });
+    expect(r.layer).toBe(2);
+    // Layer 2 strips old tool outputs — the summary must ship or that work is lost.
+    expect(r.distilledTokens).toBeGreaterThan(0);
+    expect(r.messages.some((m) => m.info.id.startsWith("lore-distilled"))).toBe(
+      true,
+    );
+    // No back-to-back assistants across the prefix/raw boundary (#424): the
+    // prefix ends with an assistant, so the first raw message must be a user.
+    const firstRaw = r.messages.find(
+      (m) => !m.info.id.startsWith("lore-distilled"),
+    );
+    expect(firstRaw?.info.role).toBe("user");
+    // The leading assistant is evicted past the boundary (role alternation) —
+    // its summary survives only via the shipped prefix.
+    expect(r.messages.some((m) => m.info.id === "sp-a1")).toBe(false);
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test("tool-stripping layers keep the distilled prefix for user-leading history (cutoff === 0, nothing evicted)", () => {
+    const SID = "strip-prefix-user-leading-sess";
+    const PROJECT = "/test/strip-prefix-user-leading";
+    const pid = ensureProject(PROJECT);
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        SID,
+        "",
+        "[]",
+        "- Summary of the earlier tool work",
+        "[]",
+        0,
+        50,
+        0,
+        Date.now(),
+      );
+
+    resetCalibration(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+
+    // User-LEADING, strictly alternating history ending on a user message.
+    // The tool-bearing assistant sits at index 1 — fromEnd ≈ 7, outside layer
+    // 2's protectedTurns*2 window — so its output is stripped, not evicted.
+    const messages = [
+      makeMsg("su-u1", "user", "read the file", SID),
+      makeMsgWithTool(
+        "su-a1",
+        "assistant",
+        "read_file",
+        '{"path":"src/a.ts"}',
+        "x".repeat(2_000),
+        SID,
+      ),
+      makeMsg("su-u2", "user", "thanks", SID),
+      makeMsg("su-a2", "assistant", "working on it", SID),
+      makeMsg("su-u3", "user", "and?", SID),
+      makeMsg("su-a3", "assistant", "still on it", SID),
+      makeMsg("su-u4", "user", "go on", SID),
+      makeMsg("su-a4", "assistant", "nearly there", SID),
+      makeMsg("su-u5", "user", "Now summarize", SID),
+    ];
+
+    setForceMinLayer(2, SID);
+    const r = transform({ messages, projectPath: PROJECT, sessionID: SID });
+    expect(r.layer).toBe(2);
+    // cutoff === 0 (nothing evicted) yet old tool output was stripped — the
+    // stripped content survives only in the summary, so the prefix must ship.
+    expect(r.distilledTokens).toBeGreaterThan(0);
+    expect(r.messages.some((m) => m.info.id.startsWith("lore-distilled"))).toBe(
+      true,
+    );
+    const firstRaw = r.messages.find(
+      (m) => !m.info.id.startsWith("lore-distilled"),
+    );
+    expect(firstRaw?.info.role).toBe("user");
+    // Nothing was evicted: every raw message id is still present, in order.
+    expect(
+      r.messages
+        .filter((m) => !m.info.id.startsWith("lore-distilled"))
+        .map((m) => m.info.id),
+    ).toEqual(messages.map((m) => m.info.id));
+    // The tool output really was stripped — replaced by the strip annotation.
+    const toolMsg = r.messages.find((m) => m.info.id === "su-a1");
+    const output = toolMsg?.parts[0] ? getToolOutput(toolMsg.parts[0]) : "?";
+    expect(output).toBeDefined();
+    expect(output).not.toContain("x".repeat(2_000));
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
 });
 
 describe("reasoning preservation (F-REASONING-AUDIT mini-pin)", () => {
@@ -3751,9 +4671,10 @@ describe("gradient — distillation snapshot caching", () => {
 
   beforeAll(() => {
     projectId = ensureProject(`/test/${PID_KEY}`);
-    // Wide enough to avoid emergency Layer 4; tests explicitly force Layer 1
-    // where the warm distilled-prefix cache is used.
-    setModelLimits({ context: 50_000, output: 1_000 });
+    // Wide enough to avoid emergency Layer 4 while 16 × ~350-token messages
+    // (~5,600 raw tokens) exceed the Layer-1 rawFillBudget so tryFit evicts
+    // older messages and includes the distilled prefix.
+    setModelLimits({ context: 20_000, output: 1_000 });
     calibrate(0);
   });
 
