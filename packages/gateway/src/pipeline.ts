@@ -17131,6 +17131,7 @@ export function accumulateOpenAINonStreamJSON(
   if (finishReason === "stop") stopReason = "end_turn";
   else if (finishReason === "length") stopReason = "max_tokens";
   else if (finishReason === "tool_calls") stopReason = "tool_use";
+  else if (finishReason === "error") stopReason = "error";
 
   const usage = validateOpenAIUsage(
     json.usage,
@@ -24358,6 +24359,21 @@ async function handleConversationTurnPrepared(
       });
       return errorResponse(502, "Recall continuation failed");
     };
+    const failUpstreamErrorFinish = (): Response => {
+      currentResp.usage = cumulativeUsage;
+      if (cumulativeCodexRateLimits.length > 0) {
+        currentResp.codexRateLimits = cumulativeCodexRateLimits;
+      }
+      reportRecallDiagnostic(
+        `upstream error finish → 502: protocol=${effectiveProtocol} ` +
+          `model=${req.model} outputTokens=${currentResp.usage?.outputTokens ?? 0} ` +
+          `recallDepth=${recallDepth} session=${sessionState.sessionID.slice(0, 16)}`,
+        "warn",
+      );
+      rollbackRecallPersistence();
+      finishUnsuccessfulStreaming(currentResp);
+      return errorResponse(502, "Upstream response ended with an error");
+    };
     // Whether this request opted into the 1M window (context-1m beta); gates the
     // client-usage cap so a 1M-capable model the client meters against 200K is
     // clamped below its ~167K auto-compact threshold (#910 regression).
@@ -24372,7 +24388,9 @@ async function handleConversationTurnPrepared(
       pendingKnowledgeDelta,
     );
 
+    if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
     while (gatewayRecallEnabled && hasRecallToolUse(currentResp)) {
+      if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
       if (
         currentResp.content.filter(
           (block) =>
@@ -24792,6 +24810,10 @@ async function handleConversationTurnPrepared(
     if (cumulativeCodexRateLimits.length > 0) {
       currentResp.codexRateLimits = cumulativeCodexRateLimits;
     }
+    // An upstream "error" finish is a failed turn, not an answer: never store
+    // it, and return 502 so the client surfaces or retries it instead of
+    // reading an empty "stop" as a finished turn.
+    if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
     if (gatewayRecallEnabled && recallBudget.stopReason())
       reportRecallDiagnostic("recall final continuation: completed");
     finishBufferedResponse(currentResp);
