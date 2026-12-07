@@ -4558,6 +4558,7 @@ describe("db", () => {
       dedupDecisions: JSON.stringify([["m1:p1", true]]),
       lastKnownMessageCount: 137,
       maxSeenMessageCount: 142,
+      evictedMessageId: "msg-evicted",
       lastAcceptedProvenanceLayer: 1,
       lastUpstream: JSON.stringify({ model: "gpt-test" }),
       parentSessionId: "parent-session",
@@ -4585,6 +4586,8 @@ describe("db", () => {
     expect(loaded?.lastKnownMessageCount).toBe(137);
     // v109: raw high-water count, persisted independently of the sent count.
     expect(loaded?.maxSeenMessageCount).toBe(142);
+    // v110: earliest raw message the gradient evicted.
+    expect(loaded?.evictedMessageId).toBe("msg-evicted");
     expect(loaded?.lastAcceptedProvenanceLayer).toBe(1);
     expect(loaded?.lastUpstream).toBe(JSON.stringify({ model: "gpt-test" }));
     expect(loaded?.parentSessionId).toBe("parent-session");
@@ -5234,34 +5237,42 @@ describe("db", () => {
       ).toBe(true);
     });
 
-    test("session_state has max_seen_message_count column", () => {
+    const restartColumns = [
+      "max_seen_message_count",
+      "evicted_message_id",
+    ] as const;
+
+    test.each(restartColumns)("session_state has %s column", (col) => {
       const cols = db()
         .query("PRAGMA table_info(session_state)")
         .all() as Array<{ name: string }>;
-      expect(cols.map((c) => c.name)).toContain("max_seen_message_count");
+      expect(cols.map((c) => c.name)).toContain(col);
     });
 
-    test("recoverMissingObjects re-adds max_seen_message_count when missing", () => {
-      const d = db();
-      d.exec("ALTER TABLE session_state DROP COLUMN max_seen_message_count");
-      expect(
-        (
-          d.query("PRAGMA table_info(session_state)").all() as Array<{
-            name: string;
-          }>
-        ).some((c) => c.name === "max_seen_message_count"),
-      ).toBe(false);
+    test.each(restartColumns)(
+      "recoverMissingObjects re-adds %s when missing",
+      (col) => {
+        const d = db();
+        d.exec(`ALTER TABLE session_state DROP COLUMN ${col}`);
+        expect(
+          (
+            d.query("PRAGMA table_info(session_state)").all() as Array<{
+              name: string;
+            }>
+          ).some((c) => c.name === col),
+        ).toBe(false);
 
-      close();
-      const fresh = db();
-      expect(
-        (
-          fresh.query("PRAGMA table_info(session_state)").all() as Array<{
-            name: string;
-          }>
-        ).some((c) => c.name === "max_seen_message_count"),
-      ).toBe(true);
-    });
+        close();
+        const fresh = db();
+        expect(
+          (
+            fresh.query("PRAGMA table_info(session_state)").all() as Array<{
+              name: string;
+            }>
+          ).some((c) => c.name === col),
+        ).toBe(true);
+      },
+    );
 
     test("recoverMissingObjects re-adds sync_conflicts.local_content when missing", () => {
       // Regression: the first sync-engine release (#782) shipped sync_conflicts

@@ -2621,6 +2621,13 @@ export const MIGRATIONS: readonly string[] = Object.freeze([
   -- on restore, preserving the pre-v109 approximation for old rows.
   ALTER TABLE session_state ADD COLUMN max_seen_message_count INTEGER;
   `,
+  `
+  -- Version 110: ID of the earliest raw message the gradient dropped from its
+  -- own output. A replay that still contains it holds the full history, so the
+  -- distilled summary need not ship; a replay without it lost that history.
+  -- NULL = Lore never evicted raw messages for this session.
+  ALTER TABLE session_state ADD COLUMN evicted_message_id TEXT;
+  `,
 ]);
 
 // Index of the migration whose work is performed by a column-presence-aware JS
@@ -5277,6 +5284,12 @@ function recoverMissingObjects(database: Database) {
         "ALTER TABLE session_state ADD COLUMN max_seen_message_count INTEGER;",
       );
     }
+    // Version 110: earliest raw message the gradient evicted (NULL = never).
+    if (!scols.some((c) => c.name === "evicted_message_id")) {
+      database.exec(
+        "ALTER TABLE session_state ADD COLUMN evicted_message_id TEXT;",
+      );
+    }
   }
   // Version 53: tool_calls.verifier (outcome-reward, #497). Recover the column
   // independently — the CREATE TABLE IF NOT EXISTS above is a no-op on an
@@ -7645,6 +7658,8 @@ export type SessionTrackingState = {
   lastKnownMessageCount?: number;
   /** v109: raw-message high-water count ever observed (host front-trim watermark). */
   maxSeenMessageCount?: number;
+  /** v110: earliest raw message the gradient evicted; null = never. */
+  evictedMessageId?: string | null;
   lastTurnAt?: number;
   lastBustAt?: number;
   // v89: last layer whose request was accepted by the upstream provider.
@@ -7796,6 +7811,10 @@ export function saveSessionTracking(
     sets.push("max_seen_message_count = ?");
     vals.push(state.maxSeenMessageCount);
   }
+  if (state.evictedMessageId !== undefined) {
+    sets.push("evicted_message_id = ?");
+    vals.push(state.evictedMessageId);
+  }
   if (state.lastTurnAt !== undefined) {
     sets.push("last_turn_at = ?");
     vals.push(state.lastTurnAt);
@@ -7891,6 +7910,8 @@ export type LoadedSessionTracking = {
   lastKnownMessageCount: number;
   /** v109: raw-message high-water count; NULL for pre-v109 / never-persisted rows. */
   maxSeenMessageCount: number | null;
+  /** v110: earliest raw message the gradient evicted; NULL = never. */
+  evictedMessageId: string | null;
   lastTurnAt: number;
   lastBustAt: number;
   // v89: accepted upstream provenance boundary; -1 means no accepted turn.
@@ -8251,7 +8272,7 @@ export function loadSessionTracking(
               resolved_conversation_ttl, warmup_state,
               dynamic_context_cap, bust_rate_ema, inter_bust_interval_ema,
               last_layer, last_known_input, last_known_message_count,
-              max_seen_message_count,
+              max_seen_message_count, evicted_message_id,
               last_turn_at, last_bust_at, last_accepted_provenance_layer,
                parent_session_id, is_subagent, parent_session_pending, parent_session_primary,
               project_path, project_path_provisional,
@@ -8287,6 +8308,7 @@ export function loadSessionTracking(
     last_known_input: number;
     last_known_message_count: number;
     max_seen_message_count: number | null;
+    evicted_message_id: string | null;
     last_turn_at: number;
     last_bust_at: number;
     last_accepted_provenance_layer: number;
@@ -8329,6 +8351,7 @@ export function loadSessionTracking(
     lastKnownInput: row.last_known_input,
     lastKnownMessageCount: row.last_known_message_count,
     maxSeenMessageCount: row.max_seen_message_count,
+    evictedMessageId: row.evicted_message_id,
     lastTurnAt: row.last_turn_at,
     lastBustAt: row.last_bust_at,
     lastAcceptedProvenanceLayer: row.last_accepted_provenance_layer,
