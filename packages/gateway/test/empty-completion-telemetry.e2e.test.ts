@@ -16,11 +16,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** Send a non-streaming openai chat request; `upstreamBody` is returned as-is. */
+/** Send an openai chat request; `upstreamBody` is returned as-is. */
 async function runWithUpstream(
   upstreamBody: string,
   contentType = "application/json",
-): Promise<void> {
+  stream = false,
+): Promise<Response> {
   harness = await createHarness({ fixtures: [] });
   const { setUpstreamInterceptor } = await import("../src/pipeline");
   setUpstreamInterceptor(
@@ -30,7 +31,7 @@ async function runWithUpstream(
         headers: { "content-type": contentType },
       }),
   );
-  await harness.request("/v1/chat/completions", {
+  return harness.request("/v1/chat/completions", {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -41,7 +42,7 @@ async function runWithUpstream(
     body: JSON.stringify({
       model: "gpt-4o-mini",
       messages: [{ role: "user", content: "hi" }],
-      stream: false,
+      stream,
       max_tokens: 50,
     }),
   });
@@ -71,6 +72,48 @@ const NONEMPTY_OPENAI = JSON.stringify({
     },
   ],
   usage: { prompt_tokens: 5, completion_tokens: 1 },
+});
+
+// Copilot-routed Gemini can end a turn with finish_reason "error": output
+// tokens billed, but no text and no tool call.
+const ERROR_OPENAI = JSON.stringify({
+  id: "c3",
+  model: "gpt-4o-mini",
+  choices: [
+    {
+      index: 0,
+      message: { role: "assistant", content: "" },
+      finish_reason: "error",
+    },
+  ],
+  usage: { prompt_tokens: 5, completion_tokens: 1637 },
+});
+
+const ERROR_OPENAI_SSE =
+  `data: ${JSON.stringify({
+    id: "c4",
+    model: "gpt-4o-mini",
+    choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+  })}\n\n` +
+  `data: ${JSON.stringify({
+    id: "c4",
+    model: "gpt-4o-mini",
+    choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+    usage: { prompt_tokens: 5, completion_tokens: 1637 },
+  })}\n\n` +
+  "data: [DONE]\n\n";
+
+describe("upstream finish_reason error", () => {
+  test.each([
+    ["non-streaming", ERROR_OPENAI, "application/json", false],
+    ["streaming", ERROR_OPENAI_SSE, "text/event-stream", true],
+  ] as const)(
+    "%s: fails the turn with 502 instead of an empty successful stop",
+    async (_label, body, contentType, stream) => {
+      const res = await runWithUpstream(body, contentType, stream);
+      expect(res.status).toBe(502);
+    },
+  );
 });
 
 describe("empty-completion telemetry wiring", () => {

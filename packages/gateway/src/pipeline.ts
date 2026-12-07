@@ -17131,6 +17131,7 @@ export function accumulateOpenAINonStreamJSON(
   if (finishReason === "stop") stopReason = "end_turn";
   else if (finishReason === "length") stopReason = "max_tokens";
   else if (finishReason === "tool_calls") stopReason = "tool_use";
+  else if (finishReason === "error") stopReason = "error";
 
   const usage = validateOpenAIUsage(
     json.usage,
@@ -24794,6 +24795,20 @@ async function handleConversationTurnPrepared(
     }
     if (gatewayRecallEnabled && recallBudget.stopReason())
       reportRecallDiagnostic("recall final continuation: completed");
+    // An upstream "error" finish is a failed turn, not an answer: never store
+    // it, and return 502 so the client surfaces or retries it instead of
+    // reading an empty "stop" as a finished turn.
+    if (currentResp.stopReason === "error") {
+      reportRecallDiagnostic(
+        `upstream error finish → 502: protocol=${effectiveProtocol} ` +
+          `model=${req.model} outputTokens=${currentResp.usage?.outputTokens ?? 0} ` +
+          `recallDepth=${recallDepth} session=${sessionState.sessionID.slice(0, 16)}`,
+        "warn",
+      );
+      rollbackRecallPersistence();
+      finishUnsuccessfulStreaming(currentResp);
+      return errorResponse(502, "Upstream response ended with an error");
+    }
     finishBufferedResponse(currentResp);
     // Telemetry: flag a completion we're about to hand back with NO usable
     // content (no text, no tool_use) — the "no response data" class
