@@ -4263,6 +4263,93 @@ describe("onIdleResume", () => {
     db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
   });
 
+  test.each([
+    ["equal", false],
+    ["equal", true],
+    ["growing", false],
+    ["growing", true],
+  ] as const)(
+    "host trim plus append with a %s count (restart: %s) ships the summary",
+    (countKind, restart) => {
+      const SID = `trim-append-sess-${countKind}-${restart}`;
+      const PROJECT = `/test/trim-append-${countKind}-${restart}`;
+      const pid = ensureProject(PROJECT);
+      resetCalibration(SID);
+      setModelLimits({ context: 100_000, output: 4_000 });
+      calibrate(0);
+      setForceMinLayer(1, SID);
+      db()
+        .query(
+          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          crypto.randomUUID(),
+          pid,
+          SID,
+          "",
+          "[]",
+          "- Summary of u1/a1",
+          "[]",
+          0,
+          50,
+          0,
+          Date.now(),
+        );
+
+      // Turn 1: everything fits, so Layer 1 keeps all raw messages and omits
+      // the summary; no count drop and no Lore eviction is ever recorded.
+      const t1 = [
+        makeMsg("ta-u1", "user", "First question", SID),
+        makeMsg("ta-a1", "assistant", "First answer", SID),
+        makeMsg("ta-u2", "user", "Second question", SID),
+        makeMsg("ta-a2", "assistant", "Second answer", SID),
+        makeMsg("ta-u3", "user", "Third question", SID),
+      ];
+      const r1 = transform({
+        messages: t1,
+        projectPath: PROJECT,
+        sessionID: SID,
+      });
+      expect(r1.layer).toBe(1);
+      expect(r1.distilledTokens).toBe(0);
+
+      if (restart) {
+        setLastTurnAtForTest(SID, Date.now());
+        saveGradientState(SID);
+        evictSession(SID);
+      }
+
+      // Turn 2: the host drops u1/a1 and appends new turns, so the count stays
+      // the same or grows while the summary is the only copy of u1/a1.
+      const added = [
+        makeMsg("ta-a3", "assistant", "Third answer", SID),
+        makeMsg("ta-u4", "user", "Fourth question", SID),
+        ...(countKind === "growing"
+          ? [
+              makeMsg("ta-a4", "assistant", "Fourth answer", SID),
+              makeMsg("ta-u5", "user", "Fifth question", SID),
+            ]
+          : []),
+      ];
+      const replay = [...t1.slice(2), ...added];
+      const r2 = transform({
+        messages: replay,
+        projectPath: PROJECT,
+        sessionID: SID,
+      });
+      expect(r2.layer).toBe(1);
+      expect(r2.distilledTokens).toBeGreaterThan(0);
+      expect(
+        r2.messages
+          .filter((m) => !m.info.id.startsWith("lore-distilled"))
+          .map((m) => m.info.id),
+      ).toEqual(replay.map((m) => m.info.id));
+
+      db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+    },
+  );
+
   test("assistant-leading history: pinned turn keeps the leading assistant and no prefix when nothing is evicted", () => {
     const SID = "assistant-leading-sess";
     const PROJECT = "/test/assistant-leading-pin";
