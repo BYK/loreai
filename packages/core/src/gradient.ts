@@ -3761,9 +3761,9 @@ function transformInner(input: {
 
   // When the cache just went cold (onIdleResume fired), skip layer 0 full-raw
   // passthrough and use a tighter raw budget ONLY if the session was already in
-  // gradient mode (effectiveMinLayer >= 1) or the raw body exceeds the post-idle
-  // raw budget / the window's API or quality limit. A small Layer-0 session whose full
-  // raw body already fits the tight post-idle budget stays at Layer 0 — forcing
+  // gradient mode (effectiveMinLayer >= 1), history was lost, or the raw body
+  // exceeds the post-idle raw budget / the window's API or quality limit. A small
+  // Layer-0 session with intact history that fits stays at Layer 0 — forcing
   // Layer 1 when tryFit would evict 0 messages permanently latches the session
   // out of Layer 0 via maxSustainedLayer for no cold-write savings.
   if (postIdleCompact) {
@@ -3779,6 +3779,11 @@ function transformInner(input: {
     // nothing and forcing it would only latch maxSustainedLayer.
     const needsPostIdleCompact =
       effectiveMinLayer >= 1 ||
+      priorEvictionSeen(
+        sessState,
+        input.messages.length + (input.sourceWindow?.offset ?? 0),
+        input.messages,
+      ) ||
       !layer0Passes(layer0Input, maxInput, maxInput) ||
       rawBodyTokens > postIdleRawBudget;
     if (needsPostIdleCompact) {

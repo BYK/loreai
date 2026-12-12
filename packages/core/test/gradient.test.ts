@@ -3688,31 +3688,103 @@ describe("onIdleResume", () => {
     // Set context=10_000, output=2_000 -> usable=8_000, bodyUsable=4_761,
     // postIdleRawBudget=952 (chars/3). Give ~600 chars/3 tokens of messages,
     // but calibrate with 1_200 real API tokens (> 952).
+    const calibratedSID = "idle-resume-calibrated-sess";
+    resetCalibration(calibratedSID);
     setModelLimits({ context: 10_000, output: 2_000 });
+    calibrate(0, calibratedSID);
     const calibratedMsgs = [
-      makeMsg("cal-u1", "user", "a".repeat(900), SID),
-      makeMsg("cal-a1", "assistant", "b".repeat(900), SID),
+      makeMsg("cal-u1", "user", "a".repeat(900), calibratedSID),
+      makeMsg("cal-a1", "assistant", "b".repeat(900), calibratedSID),
     ];
     const rCal0 = transform({
       messages: calibratedMsgs,
       projectPath: PROJECT,
-      sessionID: SID,
+      sessionID: calibratedSID,
     });
     expect(rCal0.layer).toBe(0);
-    calibrate(1_200, SID, calibratedMsgs.length); // 1,200 real API tokens > 952 postIdleRawBudget
+    calibrate(1_200, calibratedSID, calibratedMsgs.length); // 1,200 real API tokens > 952 postIdleRawBudget
 
-    setLastTurnAtForTest(SID, Date.now() - 10 * 60_000);
-    onIdleResume(SID, 5 * 60_000);
+    setLastTurnAtForTest(calibratedSID, Date.now() - 10 * 60_000);
+    onIdleResume(calibratedSID, 5 * 60_000);
     const rCalIdle = transform({
       messages: [
         ...calibratedMsgs,
-        makeMsg("cal-u2", "user", "short follow-up", SID),
+        makeMsg("cal-u2", "user", "short follow-up", calibratedSID),
       ],
       projectPath: PROJECT,
-      sessionID: SID,
+      sessionID: calibratedSID,
     });
     expect(rCalIdle.layer).toBe(0);
   });
+
+  test.each([false, true])(
+    "cold Layer-0 idle resume ships the summary after front-trimming (appended: %s)",
+    (append) => {
+      const SID = `idle-trimmed-layer0-${append}`;
+      const projectPath = `/test/${SID}`;
+      const pid = ensureProject(projectPath);
+      resetCalibration(SID);
+      setModelLimits({ context: 100_000, output: 4_000 });
+      calibrate(0);
+
+      const full = Array.from({ length: 5 }, (_, i) =>
+        makeMsg(
+          `it-${i}`,
+          i % 2 === 0 ? "user" : "assistant",
+          `turn ${i}`,
+          SID,
+        ),
+      );
+      const first = transform({ messages: full, projectPath, sessionID: SID });
+      expect(first.layer).toBe(0);
+      expect(first.distilledTokens).toBe(0);
+
+      const summary = "Summary of the first two turns";
+      db()
+        .query(
+          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          crypto.randomUUID(),
+          pid,
+          SID,
+          "",
+          "[]",
+          summary,
+          "[]",
+          0,
+          50,
+          0,
+          Date.now(),
+        );
+
+      setLastTurnAtForTest(SID, Date.now() - 10 * 60_000);
+      expect(onIdleResume(SID, 5 * 60_000).triggered).toBe(true);
+      const replay = append
+        ? [
+            ...full.slice(2),
+            makeMsg("it-5", "assistant", "turn 5", SID),
+            makeMsg("it-6", "user", "turn 6", SID),
+          ]
+        : full.slice(2);
+      const resumed = transform({
+        messages: replay,
+        projectPath,
+        sessionID: SID,
+      });
+      expect(resumed.layer).toBe(1);
+      expect(resumed.distilledTokens).toBeGreaterThan(0);
+      expect(JSON.stringify(resumed.messages)).toContain(summary);
+      expect(
+        resumed.messages
+          .filter((m) => !m.info.id.startsWith("lore-distilled"))
+          .map((m) => m.info.id),
+      ).toEqual(replay.map((m) => m.info.id));
+
+      db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+    },
+  );
 
   test.each([0, 1])(
     "postIdleCompact at the cost cap + %i token keeps Layer 0 when Layer 1 would evict nothing",
