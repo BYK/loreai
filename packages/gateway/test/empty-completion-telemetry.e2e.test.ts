@@ -272,6 +272,27 @@ describe("upstream finish_reason error", () => {
     expect(calls).toBe(2);
     await assertFailedTurnNotPersisted(8, 1639, sourceId);
   });
+
+  test("recall continuation ending in empty error is not recovered into a successful turn", async () => {
+    let calls = 0;
+    const res = await runWithUpstream(
+      () => {
+        calls++;
+        if (calls === 1) return RECALL_ONLY_OPENAI;
+        if (calls === 2) return ERROR_OPENAI;
+        // A valid response a recovery attempt would happily accept.
+        return NONEMPTY_OPENAI;
+      },
+      "application/json",
+      false,
+      true,
+    );
+    expect(res.status).toBe(502);
+    await res.text();
+    await settled();
+    expect(calls).toBe(2);
+    await assertFailedTurnNotPersisted(8, 1639);
+  });
 });
 
 describe("empty-completion telemetry wiring", () => {

@@ -24772,6 +24772,9 @@ async function handleConversationTurnPrepared(
         continuationResp.codexRateLimits = cumulativeCodexRateLimits;
       }
       currentResp = continuationResp;
+      // An error finish must fail the turn before any recovery path can turn it
+      // into a successful 200.
+      if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
       if (
         gatewayRecallEnabled &&
         currentResp.content.filter(
