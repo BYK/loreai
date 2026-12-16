@@ -4559,6 +4559,7 @@ describe("db", () => {
       lastKnownMessageCount: 137,
       maxSeenMessageCount: 142,
       anchorMessageId: "msg-anchor",
+      anchorNextMessageId: "msg-anchor-next",
       lastAcceptedProvenanceLayer: 1,
       lastUpstream: JSON.stringify({ model: "gpt-test" }),
       parentSessionId: "parent-session",
@@ -4588,6 +4589,8 @@ describe("db", () => {
     expect(loaded?.maxSeenMessageCount).toBe(142);
     // v110: first raw message the gradient saw.
     expect(loaded?.anchorMessageId).toBe("msg-anchor");
+    // v111: raw message right after the anchor.
+    expect(loaded?.anchorNextMessageId).toBe("msg-anchor-next");
     expect(loaded?.lastAcceptedProvenanceLayer).toBe(1);
     expect(loaded?.lastUpstream).toBe(JSON.stringify({ model: "gpt-test" }));
     expect(loaded?.parentSessionId).toBe("parent-session");
@@ -5240,6 +5243,7 @@ describe("db", () => {
     const restartColumns = [
       "max_seen_message_count",
       "anchor_message_id",
+      "anchor_next_message_id",
     ] as const;
 
     test.each(restartColumns)("session_state has %s column", (col) => {

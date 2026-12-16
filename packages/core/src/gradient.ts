@@ -842,6 +842,8 @@ type SessionState = {
   priorPrefixShipped: boolean;
   /** First raw message this gradient ever saw for the session — its absence from a later replay means history before it is gone */
   anchorMessageId: string | null;
+  /** Raw message right after the anchor — an edited head keeps it, a front-trim does not */
+  anchorNextMessageId: string | null;
   /** Number of messages in the most recent transform() output */
   lastTransformedCount: number;
   /** Layer used by the most recent transform() call — sticky-layer guard */
@@ -1008,6 +1010,7 @@ function makeSessionState(): SessionState {
     maxSeenMessageCount: 0,
     priorPrefixShipped: false,
     anchorMessageId: null,
+    anchorNextMessageId: null,
     lastTransformedCount: 0,
     lastLayer: 0,
     maxSustainedLayer: 0,
@@ -1097,6 +1100,7 @@ function getSessionState(sessionID: string): SessionState {
       state.maxSeenMessageCount =
         persisted.maxSeenMessageCount ?? persisted.lastKnownMessageCount;
       state.anchorMessageId = persisted.anchorMessageId;
+      state.anchorNextMessageId = persisted.anchorNextMessageId;
       state.lastTurnAt = persisted.lastTurnAt;
       // Don't restore consecutiveBusts from DB — it's a short-term rolling
       // signal that must rebuild from live API responses in the current process.
@@ -2089,6 +2093,7 @@ export function saveGradientState(sessionID: string): void {
     lastKnownMessageCount: state.lastKnownMessageCount,
     maxSeenMessageCount: state.maxSeenMessageCount,
     anchorMessageId: state.anchorMessageId,
+    anchorNextMessageId: state.anchorNextMessageId,
     lastTurnAt: state.lastTurnAt,
     // Repurpose the dead dynamicContextCap column (v24, always 0 now)
     // to persist consecutiveBusts — avoids a new DB migration.
@@ -4317,6 +4322,21 @@ function transformWithCounts(input: {
   if (input.budget) applyModelBudget(input.budget);
 
   const attemptSid = input.sessionID ?? input.messages[0]?.info.sessionID;
+  // Gateway IDs fold content in, so editing the first message renames the head
+  // while its successor keeps its ID. Re-anchor on that edit before
+  // priorEvictionSeen runs; a front-trim always replaces the successor too.
+  if (attemptSid) {
+    const s = getSessionState(attemptSid);
+    const [head, next] = input.messages;
+    if (
+      head &&
+      next &&
+      s.anchorNextMessageId !== null &&
+      next.info.id === s.anchorNextMessageId &&
+      head.info.id !== s.anchorMessageId
+    )
+      s.anchorMessageId = head.info.id;
+  }
   const original =
     input.sourceWindow?.offset && attemptSid
       ? getSessionState(attemptSid)
@@ -4389,6 +4409,11 @@ function transformWithCounts(input: {
     // count level. Set once so that loss stays visible.
     if (state.anchorMessageId === null && input.messages[0])
       state.anchorMessageId = input.messages[0].info.id;
+    if (
+      input.messages[1] &&
+      input.messages[0].info.id === state.anchorMessageId
+    )
+      state.anchorNextMessageId = input.messages[1].info.id;
     state.maxSeenMessageCount = Math.max(
       state.maxSeenMessageCount,
       totalRawSeen,
