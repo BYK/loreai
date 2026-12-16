@@ -2628,6 +2628,13 @@ export const MIGRATIONS: readonly string[] = Object.freeze([
   -- NULL = no transform recorded yet for this session.
   ALTER TABLE session_state ADD COLUMN anchor_message_id TEXT;
   `,
+  `
+  -- Version 111: ID of the raw message right after the anchor. An edited first
+  -- message gets a new content-derived gateway ID but keeps this successor, so
+  -- the gradient re-anchors instead of treating the edit as lost history.
+  -- NULL = unknown (conservative: a missing anchor still means lost history).
+  ALTER TABLE session_state ADD COLUMN anchor_next_message_id TEXT;
+  `,
 ]);
 
 // Index of the migration whose work is performed by a column-presence-aware JS
@@ -5290,6 +5297,12 @@ function recoverMissingObjects(database: Database) {
         "ALTER TABLE session_state ADD COLUMN anchor_message_id TEXT;",
       );
     }
+    // Version 111: raw message right after the anchor (NULL = unknown).
+    if (!scols.some((c) => c.name === "anchor_next_message_id")) {
+      database.exec(
+        "ALTER TABLE session_state ADD COLUMN anchor_next_message_id TEXT;",
+      );
+    }
   }
   // Version 53: tool_calls.verifier (outcome-reward, #497). Recover the column
   // independently — the CREATE TABLE IF NOT EXISTS above is a no-op on an
@@ -7660,6 +7673,8 @@ export type SessionTrackingState = {
   maxSeenMessageCount?: number;
   /** v110: first raw message the gradient saw; null = none yet. */
   anchorMessageId?: string | null;
+  /** v111: raw message right after the anchor; null = unknown. */
+  anchorNextMessageId?: string | null;
   lastTurnAt?: number;
   lastBustAt?: number;
   // v89: last layer whose request was accepted by the upstream provider.
@@ -7815,6 +7830,10 @@ export function saveSessionTracking(
     sets.push("anchor_message_id = ?");
     vals.push(state.anchorMessageId);
   }
+  if (state.anchorNextMessageId !== undefined) {
+    sets.push("anchor_next_message_id = ?");
+    vals.push(state.anchorNextMessageId);
+  }
   if (state.lastTurnAt !== undefined) {
     sets.push("last_turn_at = ?");
     vals.push(state.lastTurnAt);
@@ -7912,6 +7931,8 @@ export type LoadedSessionTracking = {
   maxSeenMessageCount: number | null;
   /** v110: first raw message the gradient saw; NULL = none yet. */
   anchorMessageId: string | null;
+  /** v111: raw message right after the anchor; NULL = unknown. */
+  anchorNextMessageId: string | null;
   lastTurnAt: number;
   lastBustAt: number;
   // v89: accepted upstream provenance boundary; -1 means no accepted turn.
@@ -8272,7 +8293,7 @@ export function loadSessionTracking(
               resolved_conversation_ttl, warmup_state,
               dynamic_context_cap, bust_rate_ema, inter_bust_interval_ema,
               last_layer, last_known_input, last_known_message_count,
-              max_seen_message_count, anchor_message_id,
+              max_seen_message_count, anchor_message_id, anchor_next_message_id,
               last_turn_at, last_bust_at, last_accepted_provenance_layer,
                parent_session_id, is_subagent, parent_session_pending, parent_session_primary,
               project_path, project_path_provisional,
@@ -8309,6 +8330,7 @@ export function loadSessionTracking(
     last_known_message_count: number;
     max_seen_message_count: number | null;
     anchor_message_id: string | null;
+    anchor_next_message_id: string | null;
     last_turn_at: number;
     last_bust_at: number;
     last_accepted_provenance_layer: number;
@@ -8352,6 +8374,7 @@ export function loadSessionTracking(
     lastKnownMessageCount: row.last_known_message_count,
     maxSeenMessageCount: row.max_seen_message_count,
     anchorMessageId: row.anchor_message_id,
+    anchorNextMessageId: row.anchor_next_message_id,
     lastTurnAt: row.last_turn_at,
     lastBustAt: row.last_bust_at,
     lastAcceptedProvenanceLayer: row.last_accepted_provenance_layer,
