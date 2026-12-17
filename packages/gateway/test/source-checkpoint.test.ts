@@ -476,7 +476,7 @@ it.each([false, true])(
     // message changes the anchor without evicting anything. The gradient must
     // re-anchor rather than inject the cached summary of the OLD prompt above
     // the complete edited replay and then keep prefix shipment latched via
-    // priorPrefixShipped — also when a restart lands between turn and edit.
+    // prefixCommitted — also when a restart lands between turn and edit.
     const source = messages.slice(0, 6);
     accept((await prepare(source)).prepared);
 

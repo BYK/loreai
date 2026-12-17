@@ -4560,6 +4560,7 @@ describe("db", () => {
       maxSeenMessageCount: 142,
       anchorMessageId: "msg-anchor",
       anchorNextMessageId: "msg-anchor-next",
+      prefixCommitted: true,
       lastAcceptedProvenanceLayer: 1,
       lastUpstream: JSON.stringify({ model: "gpt-test" }),
       parentSessionId: "parent-session",
@@ -4585,12 +4586,11 @@ describe("db", () => {
     expect(loaded?.dedupDecisions).toBe(JSON.stringify([["m1:p1", true]]));
     // v43: persisted for accurate calibrated-delta estimation after restart.
     expect(loaded?.lastKnownMessageCount).toBe(137);
-    // v109: raw high-water count, persisted independently of the sent count.
+    // v109: restart-proof history-completeness state for the gradient.
     expect(loaded?.maxSeenMessageCount).toBe(142);
-    // v110: first raw message the gradient saw.
     expect(loaded?.anchorMessageId).toBe("msg-anchor");
-    // v111: raw message right after the anchor.
     expect(loaded?.anchorNextMessageId).toBe("msg-anchor-next");
+    expect(loaded?.prefixCommitted).toBe(true);
     expect(loaded?.lastAcceptedProvenanceLayer).toBe(1);
     expect(loaded?.lastUpstream).toBe(JSON.stringify({ model: "gpt-test" }));
     expect(loaded?.parentSessionId).toBe("parent-session");
@@ -4766,6 +4766,8 @@ describe("db", () => {
     expect(loaded?.lastTurnAt).toBe(0);
     expect(loaded?.lastBustAt).toBe(0);
     expect(loaded?.lastAcceptedProvenanceLayer).toBe(-1);
+    // v109: NULL (not false) so the gradient's legacy fallback can tell them apart.
+    expect(loaded?.prefixCommitted).toBeNull();
   });
 
   // -------------------------------------------------------------------------
@@ -5244,6 +5246,7 @@ describe("db", () => {
       "max_seen_message_count",
       "anchor_message_id",
       "anchor_next_message_id",
+      "prefix_committed",
     ] as const;
 
     test.each(restartColumns)("session_state has %s column", (col) => {

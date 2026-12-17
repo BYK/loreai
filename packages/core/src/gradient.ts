@@ -838,8 +838,8 @@ type SessionState = {
   lastKnownMessageCount: number;
   /** High-water raw message count ever observed for this session — detects host front-trimming */
   maxSeenMessageCount: number;
-  /** True once raw history left the caller's view: a compressed turn shipped the distilled prefix, the host front-trimmed, or restored from persisted Layer >= 1 */
-  priorPrefixShipped: boolean;
+  /** True once the distilled prefix shipped or the host lost raw history (front-trim). Never cleared: dropping a shipped prefix busts the cache, same as the maxSustainedLayer ratchet. */
+  prefixCommitted: boolean;
   /** First raw message this gradient ever saw for the session — its absence from a later replay means history before it is gone */
   anchorMessageId: string | null;
   /** Raw message right after the anchor — an edited head keeps it, a front-trim does not */
@@ -1008,7 +1008,7 @@ function makeSessionState(): SessionState {
     lastKnownLtm: 0,
     lastKnownMessageCount: 0,
     maxSeenMessageCount: 0,
-    priorPrefixShipped: false,
+    prefixCommitted: false,
     anchorMessageId: null,
     anchorNextMessageId: null,
     lastTransformedCount: 0,
@@ -1084,9 +1084,8 @@ function getSessionState(sessionID: string): SessionState {
       } else if (state.lastLayer === 4) {
         state.maxSustainedLayer = 1;
       }
-      state.priorPrefixShipped =
-        persisted.bustRateEMA === 1 ||
-        (state.lastLayer >= 1 && persisted.bustRateEMA !== 0);
+      // v109: legacy rows (NULL) assume any compressed layer shipped the prefix.
+      state.prefixCommitted = persisted.prefixCommitted ?? state.lastLayer >= 1;
       state.lastKnownInput = persisted.lastKnownInput;
       // v43: restore the last-sent message count so the calibrated-delta
       // estimate identifies only genuinely-new messages on the resume turn
@@ -2094,11 +2093,11 @@ export function saveGradientState(sessionID: string): void {
     maxSeenMessageCount: state.maxSeenMessageCount,
     anchorMessageId: state.anchorMessageId,
     anchorNextMessageId: state.anchorNextMessageId,
+    prefixCommitted: state.prefixCommitted,
     lastTurnAt: state.lastTurnAt,
     // Repurpose the dead dynamicContextCap column (v24, always 0 now)
     // to persist consecutiveBusts — avoids a new DB migration.
     dynamicContextCap: state.consecutiveBusts,
-    bustRateEMA: state.priorPrefixShipped ? 1 : 0,
   });
 }
 
@@ -3115,21 +3114,20 @@ export function resetRawWindowCache(sessionID?: string) {
 }
 
 /**
- * True when the session previously shipped the distilled prefix, observed a
- * larger raw history (host-side front-trimming), or this replay no longer
- * holds the first raw message ever seen — i.e. raw content has been lost
- * from the caller's view and the prefix must ship to cover it. The anchor
- * check catches front-trims hidden by appends that keep the count level.
+ * True when the distilled prefix must ship even if Lore evicts nothing this
+ * turn: it already shipped / history was lost before (latched, see
+ * prefixCommitted), the host sent fewer raw messages than ever seen
+ * (front-trim), or the replay no longer holds the first raw message ever seen
+ * (a front-trim hidden by appends that keep the count level).
  */
-function priorEvictionSeen(
+function mustShipPrefix(
   sessState: SessionState,
-  totalRawSeen: number,
   messages: MessageWithParts[],
+  sourceOffset = 0,
 ): boolean {
   return (
-    sessState.priorPrefixShipped ||
-    sessState.lastWindowMessageIDs.has("lore-distilled-user") ||
-    totalRawSeen < sessState.maxSeenMessageCount ||
+    sessState.prefixCommitted ||
+    messages.length + sourceOffset < sessState.maxSeenMessageCount ||
     (sessState.anchorMessageId !== null &&
       !messages.some((m) => m.info.id === sessState.anchorMessageId))
   );
@@ -3158,14 +3156,17 @@ function tryFitStable(input: {
   TransformResult,
   "layer" | "usable" | "distilledBudget" | "rawBudget" | "refreshLtm"
 > | null {
-  // The only caller passes the trim-budgeted prefix, so an over-budget prefix
-  // here is genuinely too big for this layer.
+  // If the prefix already overflows its budget there's no point trying.
   if (input.prefixTokens > input.distilledBudget && input.prefix.length > 0)
     return null;
 
   const rawWindowCache = input.sessState.rawWindowCache;
   const cacheValid =
     rawWindowCache !== null && rawWindowCache.sessionID === input.sessionID;
+  const sourceOffset = input.sourceWindow?.offset ?? 0;
+  const keepPrefix =
+    sourceOffset > 0 ||
+    mustShipPrefix(input.sessState, input.messages, sourceOffset);
 
   if (cacheValid && rawWindowCache) {
     // Compute the pinned index from the stored raw count + new message growth.
@@ -3183,21 +3184,17 @@ function tryFitStable(input: {
     if (input.sourceWindow?.offset && windowSize > input.messages.length)
       throw new FullSourceRequired("window_exhausted");
     const pinnedIdx = Math.max(0, input.messages.length - windowSize);
-    const totalRawSeen =
-      input.messages.length + (input.sourceWindow?.offset ?? 0);
 
-    // Ensure the pinned window starts with a user message when a prefix will
-    // actually ship — the prefix ends with assistant so a leading assistant in
-    // the raw window would create back-to-back assistants (#424). Skip the
-    // advance when nothing was evicted: the prefix is omitted then, so moving
-    // the boundary would only drop a raw message and re-introduce the summary.
+    // Ship the prefix only when raw history is missing from this window;
+    // otherwise summary and raw turns would duplicate each other.
+    const shipPrefix = input.prefix.length > 0 && (pinnedIdx > 0 || keepPrefix);
+
+    // Ensure the pinned window starts with a user message when the prefix
+    // ships — the prefix ends with assistant so a leading assistant in the raw
+    // window would create back-to-back assistants (#424). Without the prefix,
+    // moving the boundary would only drop a raw message.
     let adjustedPinnedIdx = pinnedIdx;
-    if (
-      input.prefix.length > 0 &&
-      (pinnedIdx > 0 ||
-        (input.sourceWindow?.offset ?? 0) > 0 ||
-        priorEvictionSeen(input.sessState, totalRawSeen, input.messages))
-    ) {
+    if (shipPrefix) {
       while (
         adjustedPinnedIdx < input.messages.length &&
         input.messages[adjustedPinnedIdx].info.role === "assistant"
@@ -3244,22 +3241,12 @@ function tryFitStable(input: {
         const parts = cleanParts(msg.parts);
         return parts !== msg.parts ? { info: msg.info, parts } : msg;
       });
-      // When the pinned window retains every raw message (nothing evicted, no
-      // host sourceWindow offset, no prior prefix shipped, and no host-side
-      // front-trimming), omit the distilled prefix so summary and raw turns
-      // are not duplicated in context.
-      const evictedAny =
-        adjustedPinnedIdx > 0 ||
-        (input.sourceWindow?.offset ?? 0) > 0 ||
-        priorEvictionSeen(input.sessState, totalRawSeen, input.messages);
-      const effectivePrefix = evictedAny ? input.prefix : [];
-      const effectivePrefixTokens = evictedAny ? input.prefixTokens : 0;
-      const total = effectivePrefixTokens + pinnedTokens;
+      const effectivePrefixTokens = shipPrefix ? input.prefixTokens : 0;
       return {
-        messages: [...effectivePrefix, ...processed],
+        messages: shipPrefix ? [...input.prefix, ...processed] : processed,
         distilledTokens: effectivePrefixTokens,
         rawTokens: pinnedTokens,
-        totalTokens: total,
+        totalTokens: effectivePrefixTokens + pinnedTokens,
         capFit: false,
       };
     }
@@ -3283,13 +3270,6 @@ function tryFitStable(input: {
   // large can still march. That's an extreme regime (the old full-budget rescan
   // also degraded, just at the 100% boundary); higher layers (tool stripping)
   // take over when even the current turn doesn't fit the full rawBudget.
-  const totalRawSeen =
-    input.messages.length + (input.sourceWindow?.offset ?? 0);
-  const priorEvicted = priorEvictionSeen(
-    input.sessState,
-    totalRawSeen,
-    input.messages,
-  );
   const result = tryFit({
     sourceWindow: input.sourceWindow,
     messages: input.messages,
@@ -3299,7 +3279,7 @@ function tryFitStable(input: {
     rawBudget: input.rawBudget,
     rawFillBudget: Math.floor(input.rawBudget * RAW_WINDOW_EVICT_TARGET),
     strip: "none",
-    priorEvicted,
+    keepPrefix,
   });
 
   if (result) {
@@ -3784,11 +3764,7 @@ function transformInner(input: {
     // nothing and forcing it would only latch maxSustainedLayer.
     const needsPostIdleCompact =
       effectiveMinLayer >= 1 ||
-      priorEvictionSeen(
-        sessState,
-        input.messages.length + (input.sourceWindow?.offset ?? 0),
-        input.messages,
-      ) ||
+      mustShipPrefix(sessState, input.messages, input.sourceWindow?.offset) ||
       !layer0Passes(layer0Input, maxInput, maxInput) ||
       rawBodyTokens > postIdleRawBudget;
     if (needsPostIdleCompact) {
@@ -4123,13 +4099,6 @@ function transformInner(input: {
       // stages), so the high-water never relaxes an escalated stage's clamp.
       sessState.rawWindowCache = null;
       sessState.distilledBudgetHighWater = 0;
-      const totalRawSeen =
-        dedupMessages.length + (input.sourceWindow?.offset ?? 0);
-      const priorEvicted = priorEvictionSeen(
-        sessState,
-        totalRawSeen,
-        dedupMessages,
-      );
       result = tryFit({
         sourceWindow: input.sourceWindow,
         messages: dedupMessages,
@@ -4139,7 +4108,11 @@ function transformInner(input: {
         rawBudget: stageRawBudget,
         strip: stage.strip,
         protectedTurns: stage.protectedTurns,
-        priorEvicted,
+        keepPrefix: mustShipPrefix(
+          sessState,
+          dedupMessages,
+          input.sourceWindow?.offset,
+        ),
       });
     }
 
@@ -4324,7 +4297,7 @@ function transformWithCounts(input: {
   const attemptSid = input.sessionID ?? input.messages[0]?.info.sessionID;
   // Gateway IDs fold content in, so editing the first message renames the head
   // while its successor keeps its ID. Re-anchor on that edit before
-  // priorEvictionSeen runs; a front-trim always replaces the successor too.
+  // mustShipPrefix runs; a front-trim always replaces the successor too.
   if (attemptSid) {
     const s = getSessionState(attemptSid);
     const [head, next] = input.messages;
@@ -4398,11 +4371,10 @@ function transformWithCounts(input: {
     state.lastLayer = result.layer;
     const totalRawSeen =
       input.messages.length + (input.sourceWindow?.offset ?? 0);
-    const windowIDs = new Set(result.messages.map((m) => m.info.id));
     // A host front-trim loses raw history for good; latch it like a shipped
     // prefix because the watermark comparison forgets once the count regrows.
     if (result.distilledTokens > 0 || totalRawSeen < state.maxSeenMessageCount)
-      state.priorPrefixShipped = true;
+      state.prefixCommitted = true;
     // Remember the first raw message ever seen: a later replay that still
     // holds it kept the history (e.g. after a restart onto a larger window),
     // one without it lost the history before it — even when appends keep the
@@ -4428,7 +4400,7 @@ function transformWithCounts(input: {
     ) {
       state.maxSustainedLayer = result.layer;
     }
-    state.lastWindowMessageIDs = windowIDs;
+    state.lastWindowMessageIDs = new Set(result.messages.map((m) => m.info.id));
 
     // Source the shared cache-economics compressed size from the ACTUAL rebuilt
     // window (issue #881), lifted onto the same INPUT scale as cacheSizeFull
@@ -4560,11 +4532,10 @@ function tryFit(input: {
    */
   rawFillBudget?: number;
   /**
-   * True when the session previously shipped the distilled prefix or observed
-   * a larger raw history (host-side front-trimming). Preserves the prefix even
-   * when `cutoff === 0` on the remaining raw array.
+   * Ship the distilled prefix even when this call evicts nothing
+   * (`cutoff === 0`) — see mustShipPrefix().
    */
-  priorEvicted?: boolean;
+  keepPrefix?: boolean;
 }): Omit<
   TransformResult,
   "layer" | "usable" | "distilledBudget" | "rawBudget" | "refreshLtm"
@@ -4624,15 +4595,15 @@ function tryFit(input: {
   // If the cutoff produces a raw window starting with assistant(s), advance it
   // past them — otherwise loreMessagesToGateway produces back-to-back assistants
   // and the API rejects with "tool_use ids found without tool_result" (#424).
-  // Skip when cutoff === 0 (and no sourceWindow offset or prior eviction)
-  // because the distilled prefix is omitted when 0 raw messages are evicted.
-  if (
-    input.prefix.length > 0 &&
-    (cutoff > 0 ||
-      (input.sourceWindow?.offset ?? 0) > 0 ||
-      input.priorEvicted ||
-      input.strip !== "none")
-  ) {
+  // Skip when the prefix will be omitted (see shipPrefix below).
+  // shortcut: strip mode alone counts as eviction even when no tool part was
+  // actually stripped; ships a redundant summary on Layer 2-3, upgrade if that
+  // duplication shows up.
+  const prefixRequired =
+    (input.sourceWindow?.offset ?? 0) > 0 ||
+    Boolean(input.keepPrefix) ||
+    input.strip !== "none";
+  if (input.prefix.length > 0 && (cutoff > 0 || prefixRequired)) {
     while (
       cutoff < olderMessages.length &&
       olderMessages[cutoff].info.role === "assistant"
@@ -4695,25 +4666,16 @@ function tryFit(input: {
     return changed ? { info: msg.info, parts } : msg;
   });
 
-  // When tryFit retained every raw message (cutoff === 0, no host sourceWindow
-  // offset, and no prior eviction / host front-trimming), omit the distilled
-  // prefix so summary and raw turns are not duplicated in context.
-  // shortcut: strip mode alone counts as eviction even when no tool part was
-  // actually stripped; ships a redundant summary on Layer 2-3, upgrade if that
-  // duplication shows up.
-  const evictedAny =
-    cutoff > 0 ||
-    (input.sourceWindow?.offset ?? 0) > 0 ||
-    Boolean(input.priorEvicted) ||
-    input.strip !== "none";
-  const effectivePrefix = evictedAny ? input.prefix : [];
-  const effectivePrefixTokens = evictedAny ? input.prefixTokens : 0;
-  const total = effectivePrefixTokens + rawTokens;
+  // Omit the distilled prefix when every raw message is retained and nothing
+  // requires it, so summary and raw turns are not duplicated. Re-reads cutoff:
+  // the tool-pair guard above can pull it back to 0.
+  const shipPrefix = cutoff > 0 || prefixRequired;
+  const effectivePrefixTokens = shipPrefix ? input.prefixTokens : 0;
   return {
-    messages: [...effectivePrefix, ...processed],
+    messages: shipPrefix ? [...input.prefix, ...processed] : processed,
     distilledTokens: effectivePrefixTokens,
     rawTokens,
-    totalTokens: total,
+    totalTokens: effectivePrefixTokens + rawTokens,
     capFit: false,
   };
 }
