@@ -3479,6 +3479,32 @@ describe("onIdleResume", () => {
   const SID = "idle-resume-sess";
   const ONE_HOUR_MS = 60 * 60_000;
 
+  function seedSummary(
+    pid: string,
+    sid: string,
+    observations: string,
+    tokenCount = 50,
+  ) {
+    db()
+      .query(
+        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        pid,
+        sid,
+        "",
+        "[]",
+        observations,
+        "[]",
+        0,
+        tokenCount,
+        0,
+        Date.now(),
+      );
+  }
+
   beforeEach(() => {
     resetCalibration(SID);
     setModelLimits({ context: 10_000, output: 2_000 });
@@ -3740,24 +3766,7 @@ describe("onIdleResume", () => {
       expect(first.distilledTokens).toBe(0);
 
       const summary = "Summary of the first two turns";
-      db()
-        .query(
-          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          crypto.randomUUID(),
-          pid,
-          SID,
-          "",
-          "[]",
-          summary,
-          "[]",
-          0,
-          50,
-          0,
-          Date.now(),
-        );
+      seedSummary(pid, SID, summary);
 
       setLastTurnAtForTest(SID, Date.now() - 10 * 60_000);
       expect(onIdleResume(SID, 5 * 60_000).triggered).toBe(true);
@@ -3829,24 +3838,11 @@ describe("onIdleResume", () => {
 
   test("forced Layer 1 omits redundant distilled prefix when tryFit evicts 0 raw messages (cutoff === 0)", () => {
     const pid = ensureProject("/test/no-evict-prefix-suppression");
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Redundant summary of raw messages still in window",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(
+      pid,
+      SID,
+      "- Redundant summary of raw messages still in window",
+    );
 
     setModelLimits({ context: 100_000, output: 4_000 });
     calibrate(0);
@@ -3892,9 +3888,9 @@ describe("onIdleResume", () => {
     ).toBe(false);
     expect(r2.messages.length).toBe(5);
 
-    // Restart after a zero-eviction Layer-1 turn: persisted bustRateEMA === 0
+    // Restart after a zero-eviction Layer-1 turn: persisted prefix_committed = 0
     // records that the prefix was NOT shipped, so restoring lastLayer = 1 does
-    // not flip priorPrefixShipped to true and duplicate the prefix on resume.
+    // not fall back to "committed" and duplicate the prefix on resume.
     calibrate(500, SID, 5);
     setLastTurnAtForTest(SID, Date.now());
     saveGradientState(SID);
@@ -3977,24 +3973,7 @@ describe("onIdleResume", () => {
     setForceMinLayer(1, SID);
 
     const summary = "- Over-budget summary: " + "z".repeat(9_000);
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        summary,
-        "[]",
-        0,
-        3_000,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, summary, 3_000);
 
     const messages = [
       makeMsg("ob-u1", "user", "Hello", SID),
@@ -4055,24 +4034,7 @@ describe("onIdleResume", () => {
 
     // A summary of the soon-to-be-trimmed turns becomes available, then the
     // process restarts.
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Newly available summary of the early turns",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, "- Newly available summary of the early turns");
     setLastTurnAtForTest(SID, Date.now());
     saveGradientState(SID);
     evictSession(SID);
@@ -4139,24 +4101,7 @@ describe("onIdleResume", () => {
     ).toBe(layer);
 
     // The summary of the trimmed turns becomes available.
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Summary of the host-trimmed turns",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, "- Summary of the host-trimmed turns");
     // Cold resume after a restart, before any prefix ever shipped: the earlier
     // trim must survive in memory and persistence although the raw count caught up.
     const nextTurn = [...caughtUp, makeMsg("tl-next", "user", "next", SID)];
@@ -4204,24 +4149,7 @@ describe("onIdleResume", () => {
       expect(r1.messages.map((m) => m.info.id)).toEqual(["el-u2"]);
 
       // The summary of the evicted pair becomes available, then the process restarts.
-      db()
-        .query(
-          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          crypto.randomUUID(),
-          pid,
-          SID,
-          "",
-          "[]",
-          "- Summary of the evicted leading pair",
-          "[]",
-          0,
-          50,
-          0,
-          Date.now(),
-        );
+      seedSummary(pid, SID, "- Summary of the evicted leading pair");
       setLastTurnAtForTest(SID, Date.now());
       saveGradientState(SID);
       evictSession(SID);
@@ -4294,24 +4222,7 @@ describe("onIdleResume", () => {
     expect(r2.distilledTokens).toBe(0);
 
     // The summary arrives; restart onto a window that fits the host's replay.
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Summary of the first evicted pair",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, "- Summary of the first evicted pair");
     setLastTurnAtForTest(SID, Date.now());
     saveGradientState(SID);
     evictSession(SID);
@@ -4350,24 +4261,7 @@ describe("onIdleResume", () => {
       setModelLimits({ context: 100_000, output: 4_000 });
       calibrate(0);
       setForceMinLayer(1, SID);
-      db()
-        .query(
-          `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          crypto.randomUUID(),
-          pid,
-          SID,
-          "",
-          "[]",
-          "- Summary of u1/a1",
-          "[]",
-          0,
-          50,
-          0,
-          Date.now(),
-        );
+      seedSummary(pid, SID, "- Summary of u1/a1");
 
       // Turn 1: everything fits, so Layer 1 keeps all raw messages and omits
       // the summary; no count drop and no Lore eviction is ever recorded.
@@ -4426,24 +4320,7 @@ describe("onIdleResume", () => {
     const SID = "assistant-leading-sess";
     const PROJECT = "/test/assistant-leading-pin";
     const pid = ensureProject(PROJECT);
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Summary of earlier work",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, "- Summary of earlier work");
 
     resetCalibration(SID);
     setModelLimits({ context: 100_000, output: 4_000 });
@@ -4495,24 +4372,7 @@ describe("onIdleResume", () => {
     const SID = "strip-prefix-sess";
     const PROJECT = "/test/strip-prefix-suppression";
     const pid = ensureProject(PROJECT);
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Summary of the earlier tool work",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, "- Summary of the earlier tool work");
 
     resetCalibration(SID);
     setModelLimits({ context: 100_000, output: 4_000 });
@@ -4562,24 +4422,7 @@ describe("onIdleResume", () => {
     const SID = "strip-prefix-user-leading-sess";
     const PROJECT = "/test/strip-prefix-user-leading";
     const pid = ensureProject(PROJECT);
-    db()
-      .query(
-        `INSERT INTO distillations (id, project_id, session_id, narrative, facts, observations, source_ids, generation, token_count, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        pid,
-        SID,
-        "",
-        "[]",
-        "- Summary of the earlier tool work",
-        "[]",
-        0,
-        50,
-        0,
-        Date.now(),
-      );
+    seedSummary(pid, SID, "- Summary of the earlier tool work");
 
     resetCalibration(SID);
     setModelLimits({ context: 100_000, output: 4_000 });
@@ -4631,6 +4474,40 @@ describe("onIdleResume", () => {
     const output = toolMsg?.parts[0] ? getToolOutput(toolMsg.parts[0]) : "?";
     expect(output).toBeDefined();
     expect(output).not.toContain("x".repeat(2_000));
+
+    db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+  });
+
+  test("pre-v109 row (prefix_committed NULL) restores a compressed session as committed", () => {
+    const SID = "legacy-prefix-committed-sess";
+    const pid = ensureProject("/test/legacy-prefix-committed");
+    seedSummary(pid, SID, "- Summary shipped before the upgrade");
+    resetCalibration(SID);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    calibrate(0);
+    // Old row: compressed at Layer 1, prefix_committed never written.
+    saveForceMinLayer(SID, 0);
+    db()
+      .query(
+        `UPDATE session_state SET last_layer = 1, last_known_input = 500,
+           last_known_message_count = 3, last_turn_at = ?, updated_at = ?
+         WHERE session_id = ?`,
+      )
+      .run(Date.now(), Date.now(), SID);
+
+    // Nothing to evict, but the old session may already have shipped the
+    // prefix — dropping it now would bust the cache, so it keeps shipping.
+    const r = transform({
+      messages: [
+        makeMsg("lg-u1", "user", "Hello", SID),
+        makeMsg("lg-a1", "assistant", "Hi there", SID),
+        makeMsg("lg-u2", "user", "What next?", SID),
+      ],
+      projectPath: "/test/legacy-prefix-committed",
+      sessionID: SID,
+    });
+    expect(r.layer).toBe(1);
+    expect(r.distilledTokens).toBeGreaterThan(0);
 
     db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
   });
