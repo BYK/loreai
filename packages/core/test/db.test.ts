@@ -4557,6 +4557,10 @@ describe("db", () => {
       amnesia: true,
       dedupDecisions: JSON.stringify([["m1:p1", true]]),
       lastKnownMessageCount: 137,
+      maxSeenMessageCount: 142,
+      anchorMessageId: "msg-anchor",
+      anchorNextMessageId: "msg-anchor-next",
+      prefixCommitted: true,
       lastAcceptedProvenanceLayer: 1,
       lastUpstream: JSON.stringify({ model: "gpt-test" }),
       parentSessionId: "parent-session",
@@ -4582,6 +4586,11 @@ describe("db", () => {
     expect(loaded?.dedupDecisions).toBe(JSON.stringify([["m1:p1", true]]));
     // v43: persisted for accurate calibrated-delta estimation after restart.
     expect(loaded?.lastKnownMessageCount).toBe(137);
+    // v109: restart-proof history-completeness state for the gradient.
+    expect(loaded?.maxSeenMessageCount).toBe(142);
+    expect(loaded?.anchorMessageId).toBe("msg-anchor");
+    expect(loaded?.anchorNextMessageId).toBe("msg-anchor-next");
+    expect(loaded?.prefixCommitted).toBe(true);
     expect(loaded?.lastAcceptedProvenanceLayer).toBe(1);
     expect(loaded?.lastUpstream).toBe(JSON.stringify({ model: "gpt-test" }));
     expect(loaded?.parentSessionId).toBe("parent-session");
@@ -4757,6 +4766,8 @@ describe("db", () => {
     expect(loaded?.lastTurnAt).toBe(0);
     expect(loaded?.lastBustAt).toBe(0);
     expect(loaded?.lastAcceptedProvenanceLayer).toBe(-1);
+    // v109: NULL (not false) so the gradient's legacy fallback can tell them apart.
+    expect(loaded?.prefixCommitted).toBeNull();
   });
 
   // -------------------------------------------------------------------------
@@ -5230,6 +5241,45 @@ describe("db", () => {
         ).some((c) => c.name === "last_known_message_count"),
       ).toBe(true);
     });
+
+    const restartColumns = [
+      "max_seen_message_count",
+      "anchor_message_id",
+      "anchor_next_message_id",
+      "prefix_committed",
+    ] as const;
+
+    test.each(restartColumns)("session_state has %s column", (col) => {
+      const cols = db()
+        .query("PRAGMA table_info(session_state)")
+        .all() as Array<{ name: string }>;
+      expect(cols.map((c) => c.name)).toContain(col);
+    });
+
+    test.each(restartColumns)(
+      "recoverMissingObjects re-adds %s when missing",
+      (col) => {
+        const d = db();
+        d.exec(`ALTER TABLE session_state DROP COLUMN ${col}`);
+        expect(
+          (
+            d.query("PRAGMA table_info(session_state)").all() as Array<{
+              name: string;
+            }>
+          ).some((c) => c.name === col),
+        ).toBe(false);
+
+        close();
+        const fresh = db();
+        expect(
+          (
+            fresh.query("PRAGMA table_info(session_state)").all() as Array<{
+              name: string;
+            }>
+          ).some((c) => c.name === col),
+        ).toBe(true);
+      },
+    );
 
     test("recoverMissingObjects re-adds sync_conflicts.local_content when missing", () => {
       // Regression: the first sync-engine release (#782) shipped sync_conflicts

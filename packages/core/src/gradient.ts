@@ -836,6 +836,14 @@ type SessionState = {
   lastKnownLtm: number;
   /** Total messages sent to the model in the last turn (compressed count on layers 1-4) */
   lastKnownMessageCount: number;
+  /** High-water raw message count ever observed for this session — detects host front-trimming */
+  maxSeenMessageCount: number;
+  /** True once the distilled prefix shipped or the host lost raw history (front-trim). Never cleared: dropping a shipped prefix busts the cache, same as the maxSustainedLayer ratchet. */
+  prefixCommitted: boolean;
+  /** First raw message this gradient ever saw for the session — its absence from a later replay means history before it is gone */
+  anchorMessageId: string | null;
+  /** Raw message right after the anchor — an edited head keeps it, a front-trim does not */
+  anchorNextMessageId: string | null;
   /** Number of messages in the most recent transform() output */
   lastTransformedCount: number;
   /** Layer used by the most recent transform() call — sticky-layer guard */
@@ -999,6 +1007,10 @@ function makeSessionState(): SessionState {
     lastKnownInput: 0,
     lastKnownLtm: 0,
     lastKnownMessageCount: 0,
+    maxSeenMessageCount: 0,
+    prefixCommitted: false,
+    anchorMessageId: null,
+    anchorNextMessageId: null,
     lastTransformedCount: 0,
     lastLayer: 0,
     maxSustainedLayer: 0,
@@ -1072,11 +1084,22 @@ function getSessionState(sessionID: string): SessionState {
       } else if (state.lastLayer === 4) {
         state.maxSustainedLayer = 1;
       }
+      // v109: legacy rows (NULL) assume any compressed layer shipped the prefix.
+      state.prefixCommitted = persisted.prefixCommitted ?? state.lastLayer >= 1;
       state.lastKnownInput = persisted.lastKnownInput;
       // v43: restore the last-sent message count so the calibrated-delta
       // estimate identifies only genuinely-new messages on the resume turn
       // (without it, the whole conversation looks new → over-escalation). (#796)
       state.lastKnownMessageCount = persisted.lastKnownMessageCount;
+      // v109: the front-trim watermark is the RAW high-water count, which can
+      // exceed the compressed sent count — restoring the sent count made a
+      // no-offset replay whose length merely exceeded that smaller count look
+      // un-trimmed and wrongly omitted a newly available summary. Legacy rows
+      // (NULL) fall back to the sent count, the pre-v109 approximation.
+      state.maxSeenMessageCount =
+        persisted.maxSeenMessageCount ?? persisted.lastKnownMessageCount;
+      state.anchorMessageId = persisted.anchorMessageId;
+      state.anchorNextMessageId = persisted.anchorNextMessageId;
       state.lastTurnAt = persisted.lastTurnAt;
       // Don't restore consecutiveBusts from DB — it's a short-term rolling
       // signal that must rebuild from live API responses in the current process.
@@ -2067,6 +2090,10 @@ export function saveGradientState(sessionID: string): void {
     lastLayer: state.lastLayer,
     lastKnownInput: state.lastKnownInput,
     lastKnownMessageCount: state.lastKnownMessageCount,
+    maxSeenMessageCount: state.maxSeenMessageCount,
+    anchorMessageId: state.anchorMessageId,
+    anchorNextMessageId: state.anchorNextMessageId,
+    prefixCommitted: state.prefixCommitted,
     lastTurnAt: state.lastTurnAt,
     // Repurpose the dead dynamicContextCap column (v24, always 0 now)
     // to persist consecutiveBusts — avoids a new DB migration.
@@ -3087,6 +3114,26 @@ export function resetRawWindowCache(sessionID?: string) {
 }
 
 /**
+ * True when the distilled prefix must ship even if Lore evicts nothing this
+ * turn: it already shipped / history was lost before (latched, see
+ * prefixCommitted), the host sent fewer raw messages than ever seen
+ * (front-trim), or the replay no longer holds the first raw message ever seen
+ * (a front-trim hidden by appends that keep the count level).
+ */
+function mustShipPrefix(
+  sessState: SessionState,
+  messages: MessageWithParts[],
+  sourceOffset = 0,
+): boolean {
+  return (
+    sessState.prefixCommitted ||
+    messages.length + sourceOffset < sessState.maxSeenMessageCount ||
+    (sessState.anchorMessageId !== null &&
+      !messages.some((m) => m.info.id === sessState.anchorMessageId))
+  );
+}
+
+/**
  * Layer-1 tryFit with lazy eviction.
  * Uses per-session rawWindowCache from sessState (no module-level cache).
  *
@@ -3116,6 +3163,10 @@ function tryFitStable(input: {
   const rawWindowCache = input.sessState.rawWindowCache;
   const cacheValid =
     rawWindowCache !== null && rawWindowCache.sessionID === input.sessionID;
+  const sourceOffset = input.sourceWindow?.offset ?? 0;
+  const keepPrefix =
+    sourceOffset > 0 ||
+    mustShipPrefix(input.sessState, input.messages, sourceOffset);
 
   if (cacheValid && rawWindowCache) {
     // Compute the pinned index from the stored raw count + new message growth.
@@ -3134,11 +3185,16 @@ function tryFitStable(input: {
       throw new FullSourceRequired("window_exhausted");
     const pinnedIdx = Math.max(0, input.messages.length - windowSize);
 
-    // Ensure the pinned window starts with a user message when a prefix is
-    // present — the prefix ends with assistant so a leading assistant in the
-    // raw window would create back-to-back assistants (#424).
+    // Ship the prefix only when raw history is missing from this window;
+    // otherwise summary and raw turns would duplicate each other.
+    const shipPrefix = input.prefix.length > 0 && (pinnedIdx > 0 || keepPrefix);
+
+    // Ensure the pinned window starts with a user message when the prefix
+    // ships — the prefix ends with assistant so a leading assistant in the raw
+    // window would create back-to-back assistants (#424). Without the prefix,
+    // moving the boundary would only drop a raw message.
     let adjustedPinnedIdx = pinnedIdx;
-    if (input.prefix.length > 0) {
+    if (shipPrefix) {
       while (
         adjustedPinnedIdx < input.messages.length &&
         input.messages[adjustedPinnedIdx].info.role === "assistant"
@@ -3185,12 +3241,12 @@ function tryFitStable(input: {
         const parts = cleanParts(msg.parts);
         return parts !== msg.parts ? { info: msg.info, parts } : msg;
       });
-      const total = input.prefixTokens + pinnedTokens;
+      const effectivePrefixTokens = shipPrefix ? input.prefixTokens : 0;
       return {
-        messages: [...input.prefix, ...processed],
-        distilledTokens: input.prefixTokens,
+        messages: shipPrefix ? [...input.prefix, ...processed] : processed,
+        distilledTokens: effectivePrefixTokens,
         rawTokens: pinnedTokens,
-        totalTokens: total,
+        totalTokens: effectivePrefixTokens + pinnedTokens,
         capFit: false,
       };
     }
@@ -3223,6 +3279,7 @@ function tryFitStable(input: {
     rawBudget: input.rawBudget,
     rawFillBudget: Math.floor(input.rawBudget * RAW_WINDOW_EVICT_TARGET),
     strip: "none",
+    keepPrefix,
   });
 
   if (result) {
@@ -3231,7 +3288,9 @@ function tryFitStable(input: {
     // front-trimming by the host (e.g. OpenCode evicting old messages).
     // Snapshot the current rawBudget so future pin checks use the budget that
     // was in effect when this window was chosen (Option 1: snapshot isolation).
-    const rawMessageCount = result.messages.length - input.prefix.length;
+    const shippedPrefixCount =
+      result.distilledTokens > 0 ? input.prefix.length : 0;
+    const rawMessageCount = result.messages.length - shippedPrefixCount;
     if (rawMessageCount > 0) {
       input.sessState.rawWindowCache = {
         sessionID: input.sessionID,
@@ -3612,24 +3671,11 @@ function transformInner(input: {
   }
 
   // --- Post-idle compact layer ---
-  // When the cache just went cold (onIdleResume fired), skip layer 0 full-raw
-  // passthrough and use a tighter raw budget. Rationale: the entire context is
-  // a cache WRITE regardless — a smaller total costs less to write, and
-  // aggressive idle distillation already captured older history in the prefix.
-  // The flag is one-shot: consumed here and reset so subsequent turns use
-  // normal budgets once the cache is warm.
+  // Consumed one-shot after layer0Bounds() below so a small Layer-0 session
+  // that still fits the post-idle budget is not permanently latched into Layer 1.
   const postIdleCompact = sessState.postIdleCompact;
   if (postIdleCompact) {
     sessState.postIdleCompact = false;
-    // Skip layer 0 — don't pass through all raw messages on a cold cache.
-    effectiveMinLayer = Math.max(effectiveMinLayer, 1) as SafetyLayer;
-    // Use a tighter raw budget on cold cache to limit write cost. chars/3 scale
-    // (bodyUsable) to match the body estimates, same as the base rawBudget.
-    rawBudget = Math.floor(bodyUsable * 0.2);
-    log.info(
-      `post-idle compact: session=${sid} rawBudget=${rawBudget}` +
-        ` (${Math.floor(bodyUsable * cfg.budget.raw)}→${rawBudget})`,
-    );
   }
 
   let expectedInput: number;
@@ -3697,6 +3743,39 @@ function transformInner(input: {
     calibrated,
     sid,
   );
+
+  // When the cache just went cold (onIdleResume fired), skip layer 0 full-raw
+  // passthrough and use a tighter raw budget ONLY if the session was already in
+  // gradient mode (effectiveMinLayer >= 1), history was lost, or the raw body
+  // exceeds the post-idle raw budget / the window's API or quality limit. A small
+  // Layer-0 session with intact history that fits stays at Layer 0 — forcing
+  // Layer 1 when tryFit would evict 0 messages permanently latches the session
+  // out of Layer 0 via maxSustainedLayer for no cold-write savings.
+  if (postIdleCompact) {
+    const postIdleRawBudget = Math.floor(bodyUsable * 0.2);
+    // Measure raw body on the same chars/3 scale as postIdleRawBudget
+    // (expectedInput on calibrated turns is on the API token scale ~1.68x higher).
+    const rawBodyTokens = input.messages.reduce(
+      (s, m) => s + estimateMessage(m),
+      input.sourceWindow?.omittedTokens ?? 0,
+    );
+    // A miss on the cost cap alone is left to the tier gate's cost decision
+    // below: when the body fits the post-idle budget, Layer 1 would evict
+    // nothing and forcing it would only latch maxSustainedLayer.
+    const needsPostIdleCompact =
+      effectiveMinLayer >= 1 ||
+      mustShipPrefix(sessState, input.messages, input.sourceWindow?.offset) ||
+      !layer0Passes(layer0Input, maxInput, maxInput) ||
+      rawBodyTokens > postIdleRawBudget;
+    if (needsPostIdleCompact) {
+      effectiveMinLayer = Math.max(effectiveMinLayer, 1) as SafetyLayer;
+      rawBudget = postIdleRawBudget;
+      log.info(
+        `post-idle compact: session=${sid} rawBudget=${rawBudget}` +
+          ` (${Math.floor(bodyUsable * cfg.budget.raw)}→${rawBudget})`,
+      );
+    }
+  }
 
   // Record the gradient's own full-body size estimate so the shared cache-
   // economics evaluator (and therefore the warmer) read identical sizes from one
@@ -4029,6 +4108,11 @@ function transformInner(input: {
         rawBudget: stageRawBudget,
         strip: stage.strip,
         protectedTurns: stage.protectedTurns,
+        keepPrefix: mustShipPrefix(
+          sessState,
+          dedupMessages,
+          input.sourceWindow?.offset,
+        ),
       });
     }
 
@@ -4211,6 +4295,21 @@ function transformWithCounts(input: {
   if (input.budget) applyModelBudget(input.budget);
 
   const attemptSid = input.sessionID ?? input.messages[0]?.info.sessionID;
+  // Gateway IDs fold content in, so editing the first message renames the head
+  // while its successor keeps its ID. Re-anchor on that edit before
+  // mustShipPrefix runs; a front-trim always replaces the successor too.
+  if (attemptSid) {
+    const s = getSessionState(attemptSid);
+    const [head, next] = input.messages;
+    if (
+      head &&
+      next &&
+      s.anchorNextMessageId !== null &&
+      next.info.id === s.anchorNextMessageId &&
+      head.info.id !== s.anchorMessageId
+    )
+      s.anchorMessageId = head.info.id;
+  }
   const original =
     input.sourceWindow?.offset && attemptSid
       ? getSessionState(attemptSid)
@@ -4270,6 +4369,27 @@ function transformWithCounts(input: {
     state.lastTransformedCount = result.messages.length;
     state.lastTransformEstimate = result.totalTokens;
     state.lastLayer = result.layer;
+    const totalRawSeen =
+      input.messages.length + (input.sourceWindow?.offset ?? 0);
+    // A host front-trim loses raw history for good; latch it like a shipped
+    // prefix because the watermark comparison forgets once the count regrows.
+    if (result.distilledTokens > 0 || totalRawSeen < state.maxSeenMessageCount)
+      state.prefixCommitted = true;
+    // Remember the first raw message ever seen: a later replay that still
+    // holds it kept the history (e.g. after a restart onto a larger window),
+    // one without it lost the history before it — even when appends keep the
+    // count level. Set once so that loss stays visible.
+    if (state.anchorMessageId === null && input.messages[0])
+      state.anchorMessageId = input.messages[0].info.id;
+    if (
+      input.messages[1] &&
+      input.messages[0].info.id === state.anchorMessageId
+    )
+      state.anchorNextMessageId = input.messages[1].info.id;
+    state.maxSeenMessageCount = Math.max(
+      state.maxSeenMessageCount,
+      totalRawSeen,
+    );
     // Ratchet the high-water compression layer (1-3 only). Layer 0 never lowers
     // it; layer 4 (emergency) is excluded so a one-shot overflow bust never traps
     // the session at emergency — after recovery it settles back to this floor.
@@ -4411,6 +4531,11 @@ function tryFit(input: {
    * overflow again next turn).
    */
   rawFillBudget?: number;
+  /**
+   * Ship the distilled prefix even when this call evicts nothing
+   * (`cutoff === 0`) — see mustShipPrefix().
+   */
+  keepPrefix?: boolean;
 }): Omit<
   TransformResult,
   "layer" | "usable" | "distilledBudget" | "rawBudget" | "refreshLtm"
@@ -4470,7 +4595,15 @@ function tryFit(input: {
   // If the cutoff produces a raw window starting with assistant(s), advance it
   // past them — otherwise loreMessagesToGateway produces back-to-back assistants
   // and the API rejects with "tool_use ids found without tool_result" (#424).
-  if (input.prefix.length > 0) {
+  // Skip when the prefix will be omitted (see shipPrefix below).
+  // shortcut: strip mode alone counts as eviction even when no tool part was
+  // actually stripped; ships a redundant summary on Layer 2-3, upgrade if that
+  // duplication shows up.
+  const prefixRequired =
+    (input.sourceWindow?.offset ?? 0) > 0 ||
+    Boolean(input.keepPrefix) ||
+    input.strip !== "none";
+  if (input.prefix.length > 0 && (cutoff > 0 || prefixRequired)) {
     while (
       cutoff < olderMessages.length &&
       olderMessages[cutoff].info.role === "assistant"
@@ -4533,12 +4666,16 @@ function tryFit(input: {
     return changed ? { info: msg.info, parts } : msg;
   });
 
-  const total = input.prefixTokens + rawTokens;
+  // Omit the distilled prefix when every raw message is retained and nothing
+  // requires it, so summary and raw turns are not duplicated. Re-reads cutoff:
+  // the tool-pair guard above can pull it back to 0.
+  const shipPrefix = cutoff > 0 || prefixRequired;
+  const effectivePrefixTokens = shipPrefix ? input.prefixTokens : 0;
   return {
-    messages: [...input.prefix, ...processed],
-    distilledTokens: input.prefixTokens,
+    messages: shipPrefix ? [...input.prefix, ...processed] : processed,
+    distilledTokens: effectivePrefixTokens,
     rawTokens,
-    totalTokens: total,
+    totalTokens: effectivePrefixTokens + rawTokens,
     capFit: false,
   };
 }
