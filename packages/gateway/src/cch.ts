@@ -246,12 +246,31 @@ const VERSION_SEEDS: Record<string, bigint> = {
   "2.1.330": SEED_2_1_138,
   "2.1.332": SEED_2_1_138,
   "2.1.331": SEED_2_1_138,
+  "2.1.355": SEED_2_1_138,
+  "2.1.333": SEED_2_1_138,
+  "2.1.334": SEED_2_1_138,
+  "2.1.335": SEED_2_1_138,
+  "2.1.336": SEED_2_1_138,
+  "2.1.337": SEED_2_1_138,
+  "2.1.339": SEED_2_1_138,
+  "2.1.340": SEED_2_1_138,
+  "2.1.341": SEED_2_1_138,
+  "2.1.345": SEED_2_1_138,
+  "2.1.346": SEED_2_1_138,
+  "2.1.347": SEED_2_1_138,
+  "2.1.348": SEED_2_1_138,
+  "2.1.349": SEED_2_1_138,
+  "2.1.350": SEED_2_1_138,
+  "2.1.351": SEED_2_1_138,
+  "2.1.352": SEED_2_1_138,
+  "2.1.353": SEED_2_1_138,
+  "2.1.354": SEED_2_1_138,
   // Future versions: extract and add entries here.
   // Use `pnpm exec tsx scripts/extract-cch-seed.ts --version X.Y.Z` to extract.
 };
 
 /** Version we pin worker billing headers to (must have a known seed). */
-const WORKER_VERSION = "2.1.332";
+const WORKER_VERSION = "2.1.355";
 const WORKER_SEED = VERSION_SEEDS[WORKER_VERSION];
 if (WORKER_SEED === undefined) {
   throw new Error(`Missing CCH seed for worker version ${WORKER_VERSION}`);
