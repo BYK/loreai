@@ -7,11 +7,11 @@ permissions:
 jobs:
   loop:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
@@ -30,26 +30,35 @@ jobs:
           NODE_NO_WARNINGS: 1
           LORE_LOCAL_MODEL_PATH: ${{ github.workspace }}/.vendor-build/.model-cache
         run: |
-          cat /proc/sys/kernel/core_pattern
           sudo mkdir -p /cores && sudo chmod 777 /cores
           echo '/cores/core.%e.%p.sig%s' | sudo tee /proc/sys/kernel/core_pattern
-          sudo sysctl -w kernel.core_uses_pid=0 >/dev/null
           ulimit -c unlimited
           sudo apt-get install -y gdb >/dev/null 2>&1 || true
-          G=packages/gateway/test
-          F="$G/native-recall-parallel.test.ts $G/opencode-parent-state.test.ts $G/claude-usage-headers.test.ts $G/install-download.test.ts"
-          end=$((SECONDS+900)); n=0; bad=0
+          T=/sys/kernel/tracing
+          echo 'sig==9||sig==11||sig==15||sig==6||sig==7||sig==4' | sudo tee $T/events/signal/signal_generate/filter
+          echo 1 | sudo tee $T/events/signal/signal_generate/enable
+          echo 1 | sudo tee $T/events/oom/mark_victim/enable || true
+          echo 20000 | sudo tee $T/buffer_size_kb
+          V=$(ls $(readlink -f node_modules/vitest)/dist/chunks/cli-api.*.js)
+          sed -i 's|emitUnexpectedExit = () => {|emitUnexpectedExit = (code, signal) => { console.error("DIAG-EXIT", new Date().toISOString(), "code", code, "signal", signal, "pid", this.worker._fork?.pid);|' $V
+          grep -c DIAG-EXIT $V
+          pnpm exec tsx scripts/test-shards.ts plan --shard 1/4 > .shard-files
+          end=$((SECONDS+1320)); n=0; bad=0
           while [ $SECONDS -lt $end ]; do
-            n=$((n+1))
-            if ! pnpm exec vitest run $F --maxWorkers=2 --coverage.enabled --coverage.reporter=json --coverage.include=packages/core/src/config.ts > run.log 2>&1; then
-              bad=$((bad+1)); echo "=== FAIL at iteration $n"; tail -60 run.log; ls -la /cores
-              sudo dmesg | tail -15 || true
+            n=$((n+1)); echo | sudo tee $T/trace >/dev/null
+            if ! xargs -a .shard-files pnpm exec vitest run --maxWorkers=2 --coverage.enabled --coverage.reporter=json > run.log 2>&1; then
+              bad=$((bad+1)); echo "=== FAIL at iteration $n"; grep -nE "DIAG-EXIT|FAIL|AssertionError|Error:.*vitest|Worker exited|Test Files|Tests " run.log | head -40
+              p=$(grep -oE 'DIAG-EXIT.*' run.log | grep -oE 'pid [0-9]+' | head -1 | cut -d' ' -f2)
+              L=$(grep -n DIAG-EXIT run.log | head -1 | cut -d: -f1); [ -n "$L" ] && sed -n "$((L-40)),$((L+3))p" run.log | cut -c1-220
+              echo "--- signals"; sudo cat $T/trace | grep -v '^#' | tail -150
+              echo "--- dead pid $p"; sudo cat $T/trace | grep "pid=$p " || true
+              sudo dmesg | tail -10; ls -la /cores
               for c in /cores/core.*; do
                 [ -e "$c" ] || continue
-                gdb -batch -ex 'info threads' -ex 'bt 40' -ex 'thread apply all bt 14' "$(which node)" "$c" 2>/dev/null | cut -c1-260 | head -400
-                sudo rm -f "$c"
+                gdb -batch -ex 'bt 40' -ex 'thread apply all bt 12' "$(which node)" "$c" 2>/dev/null | cut -c1-240 | head -300
               done
               [ $bad -ge 2 ] && break
             fi
+            sudo rm -f /cores/core.*
           done
           echo "RESULT iterations=$n failures=$bad"
