@@ -240,50 +240,52 @@ export interface ShutdownableWorker {
 }
 
 /**
- * Ask a worker to exit cooperatively, but never wait longer than `timeoutMs`: on timeout,
- * force-`terminate()` it.
+ * Ask a worker to exit and wait until it has. The worker exits as soon as its
+ * event loop is free, so a synchronous inference call delays it.
+ *
+ * Native ONNX calls cannot be interrupted. When one returns into a terminated
+ * thread, the addon throws an uncatchable `Napi::Error` that aborts the whole
+ * process, so a busy native worker is never `terminate()`d: this promise stays
+ * pending until the call returns, and callers with a hard deadline must bound it
+ * themselves. WASM calls can be interrupted safely, and they can run for tens of
+ * seconds, so a worker for which `canTerminate()` is true is terminated halfway
+ * through `timeoutMs`, leaving the rest to confirm its exit.
  */
 export function awaitWorkerShutdown(
   worker: ShutdownableWorker,
   timeoutMs: number,
+  canTerminate: () => boolean,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    let done = false;
-    let forceStarted = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
+    const terminate = (): void => {
+      worker.terminate().then(
+        () => resolve(),
+        (cause: unknown) =>
+          reject(
+            new Error("embedding worker termination was not confirmed", {
+              cause,
+            }),
+          ),
+      );
+    };
+    const killTimer = setTimeout(
+      () => {
+        if (canTerminate()) terminate();
+      },
+      Math.max(0, timeoutMs / 2),
+    );
+    killTimer.unref?.();
+    worker.on("exit", () => {
       clearTimeout(killTimer);
       resolve();
-    };
-    const forceTerminate = (): void => {
-      if (done || forceStarted) return;
-      forceStarted = true;
-      void worker.terminate().then(finish, (cause: unknown) => {
-        if (done) return;
-        done = true;
-        clearTimeout(killTimer);
-        reject(
-          new Error("embedding worker termination was not confirmed", {
-            cause,
-          }),
-        );
-      });
-    };
-    // Hard cap: if the worker is mid-inference (an uninterruptible
-    // single-threaded ONNX batch) and never emits "exit", force-terminate it
-    // so process shutdown can't hang. Terminating is safe — all SQLite state
-    // lives on the main thread; the worker is stateless.
-    const killTimer = setTimeout(forceTerminate, Math.max(0, timeoutMs));
-    killTimer.unref?.();
-
-    worker.on("exit", finish);
+    });
     try {
       worker.postMessage({ type: "shutdown" } satisfies WorkerInbound);
     } catch {
-      // Posting can also fail during a termination race. Ask Node to terminate
-      // and use that promise as the authoritative exit confirmation.
-      forceTerminate();
+      // Posting can fail during a termination race. The worker cannot be asked
+      // to exit, so use Node's termination promise as the exit confirmation.
+      clearTimeout(killTimer);
+      terminate();
     }
   });
 }

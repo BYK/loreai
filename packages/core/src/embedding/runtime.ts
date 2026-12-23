@@ -48,8 +48,10 @@ function trackProviderGenerationShutdown(
   return providerGenerations.track(shutdown);
 }
 
-async function settleProviderGenerations(): Promise<void> {
+async function settleProviderGenerations(timeoutMs?: number): Promise<void> {
   await providerGenerations.settle({
+    timeoutMs,
+    timeoutMessage: "embedding worker did not exit before shutdown deadline",
     failureMessage: "embedding worker termination was not confirmed",
   });
 }
@@ -94,14 +96,19 @@ export function resetProvider(timeoutMs?: number): Promise<void> {
   return shutdownPromise;
 }
 
-/** Shut down the current provider and prevent any new provider from being created. */
+/**
+ * Shut down the current provider and prevent any new provider from being
+ * created. Rejects if a worker is still running after `timeoutMs`, which can
+ * happen when a native inference call outlasts it; the caller must then exit
+ * without NAPI teardown (the gateway's `forcedExit`).
+ */
 export async function shutdownProvider(timeoutMs?: number): Promise<void> {
   providerAdmissionClosed = true;
   if (cachedProvider instanceof EmbeddingPool) {
     void trackProviderGenerationShutdown(cachedProvider.shutdown(timeoutMs));
   }
   cachedProvider = null; // null (not undefined) → getProvider() returns null, won't create new
-  await settleProviderGenerations();
+  await settleProviderGenerations(timeoutMs);
 }
 
 /** @deprecated Test compatibility alias; use {@link shutdownProvider}. */

@@ -52,6 +52,7 @@ class FakeWorker extends EventEmitter {
   gotShutdown = false;
   terminated = false;
   exitOnShutdown = true;
+  throwOnShutdown = false;
   throwOnNextEmbed = false;
 
   postMessage(msg: unknown): void {
@@ -65,6 +66,7 @@ class FakeWorker extends EventEmitter {
       this.embedIds.push(m.id);
       this.embedTexts.push(m.texts ?? []);
     } else if (m.type === "shutdown") {
+      if (this.throwOnShutdown) throw new Error("worker already gone");
       this.gotShutdown = true;
       // A real worker drains + exits; mirror that so awaitWorkerShutdown resolves.
       if (this.exitOnShutdown) this.emit("exit", 0);
@@ -1764,7 +1766,7 @@ describe("EmbeddingPool dispatch (#999)", () => {
     await flush();
     fakes[0].completeAll();
     await warm;
-    fakes[0].exitOnShutdown = false;
+    fakes[0].throwOnShutdown = true;
     fakes[0].terminate = () =>
       Promise.reject(new Error("embedding terminate boom"));
 
@@ -1795,7 +1797,7 @@ describe("EmbeddingPool dispatch (#999)", () => {
     expect(shutdownDone).toBe(true);
   });
 
-  it("process shutdown propagates a failed prior-generation termination", async () => {
+  it("process shutdown stops waiting at its deadline for a worker that is still running", async () => {
     _setEmbedPoolSizeForTest(1);
     const fakes = installFakeWorkers();
     const warm = embed(["warm"], "document");
@@ -1803,6 +1805,43 @@ describe("EmbeddingPool dispatch (#999)", () => {
     fakes[0].completeAll();
     await warm;
     fakes[0].exitOnShutdown = false;
+
+    await expect(shutdownProvider(20)).rejects.toThrow(
+      "embedding worker did not exit before shutdown deadline",
+    );
+    expect(fakes[0].terminated).toBe(false);
+
+    fakes[0].exit();
+    await expect(shutdownProvider(1000)).resolves.toBeUndefined();
+  });
+
+  it("process shutdown interrupts a busy WASM worker within its deadline", async () => {
+    _setEmbedPoolSizeForTest(1);
+    const fakes = installFakeWorkers();
+    const busy = settle(embed(["busy"], "document"));
+    await flush();
+    fakes[0].emit("message", { type: "using-wasm" });
+    fakes[0].startNext();
+    fakes[0].exitOnShutdown = false;
+    const terminate = fakes[0].terminate.bind(fakes[0]);
+    fakes[0].terminate = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return terminate();
+    };
+
+    await expect(shutdownProvider(1000)).resolves.toBeUndefined();
+    expect(fakes[0].terminated).toBe(true);
+    expect((await busy).ok).toBe(false);
+  });
+
+  it("process shutdown propagates a failed prior-generation termination", async () => {
+    _setEmbedPoolSizeForTest(1);
+    const fakes = installFakeWorkers();
+    const warm = embed(["warm"], "document");
+    await flush();
+    fakes[0].completeAll();
+    await warm;
+    fakes[0].throwOnShutdown = true;
     fakes[0].terminate = () => Promise.reject(new Error("terminate boom"));
 
     const reset = resetProvider(10);

@@ -103,7 +103,15 @@ export interface InitNeedsWasm {
   error: string;
 }
 
+/** The worker runs on the WASM backend. Unlike a native ONNX call, WASM can be
+ *  interrupted, so the main thread may safely `terminate()` this worker while it
+ *  is busy. Posted before the model loads. */
+export interface UsingWasm {
+  type: "using-wasm";
+}
+
 export type WorkerOutbound =
+  | UsingWasm
   | EmbedStarted
   | EmbedResult
   | EmbedError
