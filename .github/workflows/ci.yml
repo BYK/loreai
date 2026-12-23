@@ -441,10 +441,11 @@ jobs:
 
       - name: Install Craft CLI
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        # Not via api.github.com: its unauthenticated rate limit is per IP, which
+        # hosted runners share, so the lookup fails at random with a 403.
         run: |
-          CRAFT_URL=$(curl -fsSL https://api.github.com/repos/getsentry/craft/releases/latest \
-            | jq -r '.assets[] | select(.name == "craft") | .browser_download_url')
-          sudo curl -fsSL -o /usr/local/bin/craft "$CRAFT_URL"
+          sudo curl -fsSL --retry 3 -o /usr/local/bin/craft \
+            https://github.com/getsentry/craft/releases/latest/download/craft
           sudo chmod +x /usr/local/bin/craft
 
       - name: Compute nightly version
