@@ -493,6 +493,8 @@ export class LocalProvider implements EmbeddingProvider {
   private shutdownPromise: Promise<void> | null = null;
   /** Superseded workers remain owned until terminate() confirms their exit. */
   private readonly retiredWorkers = new OwnedRetirements<ShutdownableWorker>();
+  /** Workers running WASM, which are safe to terminate mid-inference. */
+  private readonly wasmWorkers = new WeakSet<ShutdownableWorker>();
   private modelId: string;
   private dimensions: number;
   private maxTokens: number;
@@ -677,6 +679,11 @@ export class LocalProvider implements EmbeddingProvider {
 
       // Wire up response handler.
       this.worker.on("message", (msg: WorkerOutbound) => {
+        // Recorded even for a retired worker: its shutdown depends on it.
+        if (msg.type === "using-wasm") {
+          this.wasmWorkers.add(spawned);
+          return;
+        }
         if (this.worker !== spawned) return; // superseded worker — ignore
         switch (msg.type) {
           case "started": {
@@ -1221,7 +1228,9 @@ export class LocalProvider implements EmbeddingProvider {
           // Don't let a mid-backfill ref keep the event loop alive while we wait
           // for the worker to exit.
           worker.unref();
-          await awaitWorkerShutdown(worker, timeoutMs);
+          await awaitWorkerShutdown(worker, timeoutMs, () =>
+            this.wasmWorkers.has(worker),
+          );
         })(),
         this.settleRetiredWorkers(timeoutMs),
       ]);

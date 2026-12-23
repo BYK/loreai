@@ -14,8 +14,8 @@
  *     (where the bug was first seen) — that runtime's `bun:ffi` lets us call
  *     `_exit` directly. Under Node, falls back to `process.exit()` because
  *     Node handles NAPI teardown correctly *when the worker has already exited*
- *     (which is the common case here — the worker self-exits via a deferred
- *     `process.exit(0)` in `embedding-worker.ts:808` before this is called).
+ *     (which is the common case here — the worker exits by itself on
+ *     a `shutdown` message, see `embedding-worker.ts`, before this is called).
  *   - `forcedExit()`: the FORCED path (deadline timeout, second signal, child
  *     error). Always skips teardown — under Bun via `_exit` FFI, under Node via
  *     `process.kill(process.pid, 'SIGKILL')` (the only portable Node mechanism

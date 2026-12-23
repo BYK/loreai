@@ -1815,6 +1815,25 @@ describe("EmbeddingPool dispatch (#999)", () => {
     await expect(shutdownProvider(1000)).resolves.toBeUndefined();
   });
 
+  it("process shutdown interrupts a busy WASM worker within its deadline", async () => {
+    _setEmbedPoolSizeForTest(1);
+    const fakes = installFakeWorkers();
+    const busy = settle(embed(["busy"], "document"));
+    await flush();
+    fakes[0].emit("message", { type: "using-wasm" });
+    fakes[0].startNext();
+    fakes[0].exitOnShutdown = false;
+    const terminate = fakes[0].terminate.bind(fakes[0]);
+    fakes[0].terminate = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return terminate();
+    };
+
+    await expect(shutdownProvider(1000)).resolves.toBeUndefined();
+    expect(fakes[0].terminated).toBe(true);
+    expect((await busy).ok).toBe(false);
+  });
+
   it("process shutdown propagates a failed prior-generation termination", async () => {
     _setEmbedPoolSizeForTest(1);
     const fakes = installFakeWorkers();

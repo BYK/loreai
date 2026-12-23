@@ -240,30 +240,24 @@ export interface ShutdownableWorker {
 }
 
 /**
- * Ask a worker to exit and wait until it has. An in-flight request may delay
- * the exit by up to `graceMs`, plus the rest of any native call already running.
+ * Ask a worker to exit and wait until it has. The worker exits as soon as its
+ * event loop is free, so a synchronous inference call delays it.
  *
- * The worker enforces the grace period itself; we never `terminate()` a busy
- * one. Native ONNX calls cannot be interrupted, and when the call returns into
- * a terminated thread the addon throws an uncatchable `Napi::Error` that aborts
- * the whole process. `terminate()` would not finish any sooner either, because
- * it also has to wait for the call to return. Callers with a hard deadline must
- * bound this promise themselves.
+ * Native ONNX calls cannot be interrupted. When one returns into a terminated
+ * thread, the addon throws an uncatchable `Napi::Error` that aborts the whole
+ * process, so a busy native worker is never `terminate()`d: this promise stays
+ * pending until the call returns, and callers with a hard deadline must bound it
+ * themselves. WASM calls can be interrupted safely, and they can run for tens of
+ * seconds, so a worker for which `canTerminate()` is true is terminated halfway
+ * through `timeoutMs`, leaving the rest to confirm its exit.
  */
 export function awaitWorkerShutdown(
   worker: ShutdownableWorker,
-  graceMs: number,
+  timeoutMs: number,
+  canTerminate: () => boolean,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    worker.on("exit", () => resolve());
-    try {
-      worker.postMessage({
-        type: "shutdown",
-        graceMs: Math.max(0, graceMs),
-      } satisfies WorkerInbound);
-    } catch {
-      // Posting can fail during a termination race. The worker cannot be asked
-      // to exit, so use Node's termination promise as the exit confirmation.
+    const terminate = (): void => {
       worker.terminate().then(
         () => resolve(),
         (cause: unknown) =>
@@ -273,6 +267,25 @@ export function awaitWorkerShutdown(
             }),
           ),
       );
+    };
+    const killTimer = setTimeout(
+      () => {
+        if (canTerminate()) terminate();
+      },
+      Math.max(0, timeoutMs / 2),
+    );
+    killTimer.unref?.();
+    worker.on("exit", () => {
+      clearTimeout(killTimer);
+      resolve();
+    });
+    try {
+      worker.postMessage({ type: "shutdown" } satisfies WorkerInbound);
+    } catch {
+      // Posting can fail during a termination race. The worker cannot be asked
+      // to exit, so use Node's termination promise as the exit confirmation.
+      clearTimeout(killTimer);
+      terminate();
     }
   });
 }

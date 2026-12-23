@@ -392,6 +392,7 @@ async function loadPipeline(): Promise<void> {
   // model-parse failure is "native couldn't parse it" iff WASM was NOT selected.
   // This drives the init-needs-wasm respawn decision in ensurePipeline (#1379).
   usedNativeBinding = !globals.__LORE_NPM_WASM_PATHS__;
+  if (!usedNativeBinding) post({ type: "using-wasm" });
 
   const transformers = await import("@huggingface/transformers");
   const { pipeline, env, layer_norm } = transformers;
@@ -735,7 +736,6 @@ async function runInference(texts: string[]): Promise<Float32Array[]> {
 }
 
 async function processEmbed(req: EmbedRequest): Promise<void> {
-  inflight++;
   try {
     await ensurePipeline();
     post({ type: "started", id: req.id });
@@ -803,9 +803,6 @@ async function processEmbed(req: EmbedRequest): Promise<void> {
       // Non-fatal per-request error — reject just this request, keep serving.
       post({ type: "error", id: req.id, error: raw });
     }
-  } finally {
-    inflight--;
-    maybeExit();
   }
 }
 
@@ -813,19 +810,7 @@ async function processEmbed(req: EmbedRequest): Promise<void> {
 // Shutdown handling
 // ---------------------------------------------------------------------------
 
-let inflight = 0;
 let shutdownRequested = false;
-
-function maybeExit(): void {
-  if (shutdownRequested && inflight === 0) {
-    // Deferred process.exit(0) lets any pending setImmediate / microtask
-    // callbacks (e.g. onnxruntime-node NAPI result conversion) complete
-    // before we tear down the V8 isolate.  A plain port.close() is not
-    // sufficient: native NAPI handles can keep the event loop alive
-    // indefinitely.
-    setTimeout(() => process.exit(0), 0);
-  }
-}
 
 function post(msg: WorkerOutbound): void {
   port.postMessage(msg);
@@ -840,13 +825,12 @@ port.on("message", (msg: WorkerInbound) => {
       break;
     case "shutdown":
       shutdownRequested = true;
-      queue.length = 0; // Drop queued (not in-flight) requests.
-      maybeExit();
-      // An in-flight request that never settles (e.g. a stalled model download)
-      // must not keep this thread alive. Native ONNX calls are synchronous, so
-      // this timer cannot fire inside one: exiting here is safe, whereas an
-      // outside worker.terminate() can land mid-call and abort the process.
-      if (inflight > 0) setTimeout(() => process.exit(0), msg.graceMs);
+      queue.length = 0;
+      // Exit at once, even with a request in flight: the main thread has
+      // already rejected it. Native ONNX calls are synchronous, so this handler
+      // never runs inside one and exiting here is safe. An outside
+      // worker.terminate() can land mid-call and abort the whole process.
+      process.exit(0);
       break;
   }
 });

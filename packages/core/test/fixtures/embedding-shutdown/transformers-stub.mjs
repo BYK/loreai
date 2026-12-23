@@ -4,6 +4,8 @@
  * deterministically and without a model download.
  *
  *   native: inference is one long, synchronous native ONNX Runtime call.
+ *   wasm:   inference is one endless synchronous call that, like WASM, can be
+ *           interrupted; the npm bundle's WASM marker selects that backend.
  *   stall:  model loading never settles, like a hung download.
  */
 import { createRequire, registerHooks } from "node:module";
@@ -95,7 +97,14 @@ async function nativePipeline() {
   };
 }
 
-globalThis.__loreTestPipeline =
-  workerData.testMode === "native"
-    ? nativePipeline
-    : () => new Promise(() => setInterval(() => {}, 1_000));
+const pipelines = {
+  native: nativePipeline,
+  wasm: async () => async () => {
+    for (;;);
+  },
+  stall: () => new Promise(() => setInterval(() => {}, 1_000)),
+};
+globalThis.__loreTestPipeline = pipelines[workerData.testMode];
+if (workerData.testMode === "wasm") {
+  globalThis.__LORE_NPM_WASM_PATHS__ = {};
+}

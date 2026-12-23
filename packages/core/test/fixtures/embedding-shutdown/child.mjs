@@ -21,6 +21,13 @@ const worker = new Worker(
     },
   },
 );
+const messages = [];
+let onStarted;
+const started = new Promise((resolve) => (onStarted = resolve));
+worker.on("message", (message) => {
+  messages.push(message.type);
+  if (message.type === "started") onStarted();
+});
 await once(worker, "online");
 worker.postMessage({
   type: "embed",
@@ -29,11 +36,10 @@ worker.postMessage({
   inputType: "document",
   priority: "normal",
 });
-if (mode === "native") {
-  const [message] = await once(worker, "message");
-  if (message.type !== "started") throw new Error(JSON.stringify(message));
-}
+if (mode !== "stall") await started;
 let exitCode;
 worker.on("exit", (code) => (exitCode = code));
-await awaitWorkerShutdown(worker, 20);
+await awaitWorkerShutdown(worker, 20, () =>
+  messages.includes("using-wasm"),
+);
 console.log(`worker exited: ${exitCode}`);

@@ -50,11 +50,12 @@ const CHILD = fileURLToPath(
 
 describe("awaitWorkerShutdown", () => {
   test.each([
-    ["native", "inside a native inference call"],
-    ["stall", "waiting on a model load that never settles"],
+    ["native", "inside a native inference call", 0],
+    ["wasm", "inside a WASM inference call that never returns", 1],
+    ["stall", "waiting on a model load that never settles", 0],
   ])(
     "exits a real worker without aborting the process: %s (%s)",
-    async (mode) => {
+    async (mode, _description, exitCode) => {
       const child = spawn(process.execPath, [CHILD, mode], {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 60_000,
@@ -67,26 +68,26 @@ describe("awaitWorkerShutdown", () => {
       expect({ code, signal, stdout }, stderr).toEqual({
         code: 0,
         signal: null,
-        stdout: "worker exited: 0\n",
+        stdout: `worker exited: ${exitCode}\n`,
       });
     },
   );
 
   test("resolves on cooperative exit without terminating", async () => {
     const { worker, calls } = makeFakeWorker({ autoExit: true });
-    await awaitWorkerShutdown(worker, 1000);
-    expect(calls.posted).toEqual([{ type: "shutdown", graceMs: 1000 }]);
+    await awaitWorkerShutdown(worker, 1000, () => false);
+    expect(calls.posted).toEqual([{ type: "shutdown" }]);
     expect(calls.terminated).toBe(0);
   });
 
-  test("keeps waiting for a busy worker instead of terminating it", async () => {
+  test("keeps waiting for a busy native worker instead of terminating it", async () => {
     const { worker, calls, emitExit } = makeFakeWorker(); // never auto-exits
     let settled = false;
-    const shutdown = awaitWorkerShutdown(worker, 5).then(() => {
+    const shutdown = awaitWorkerShutdown(worker, 5, () => false).then(() => {
       settled = true;
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(calls.posted).toEqual([{ type: "shutdown", graceMs: 5 }]);
+    expect(calls.posted).toEqual([{ type: "shutdown" }]);
     expect(calls.terminated).toBe(0);
     expect(settled).toBe(false);
 
@@ -95,10 +96,20 @@ describe("awaitWorkerShutdown", () => {
     expect(calls.terminated).toBe(0);
   });
 
+  test("terminates a busy WASM worker before the deadline", async () => {
+    const { worker, calls } = makeFakeWorker(); // never auto-exits
+    let isWasm = false;
+    const shutdown = awaitWorkerShutdown(worker, 100, () => isWasm);
+    isWasm = true; // the backend can be reported after shutdown started
+    await shutdown;
+    expect(calls.posted).toEqual([{ type: "shutdown" }]);
+    expect(calls.terminated).toBe(1);
+  });
+
   test("confirms termination when postMessage throws", async () => {
     const { worker, calls } = makeFakeWorker({ throwOnPost: true });
     const terminateSpy = vi.spyOn(worker, "terminate");
-    await awaitWorkerShutdown(worker, 1000);
+    await awaitWorkerShutdown(worker, 1000, () => false);
     expect(calls.terminated).toBe(1);
     expect(terminateSpy).toHaveBeenCalledTimes(1);
   });
@@ -109,8 +120,8 @@ describe("awaitWorkerShutdown", () => {
       new Error("terminate boom"),
     );
 
-    await expect(awaitWorkerShutdown(worker, 1000)).rejects.toThrow(
-      "embedding worker termination was not confirmed",
-    );
+    await expect(
+      awaitWorkerShutdown(worker, 1000, () => false),
+    ).rejects.toThrow("embedding worker termination was not confirmed");
   });
 });

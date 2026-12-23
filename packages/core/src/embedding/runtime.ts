@@ -105,11 +105,7 @@ export function resetProvider(timeoutMs?: number): Promise<void> {
 export async function shutdownProvider(timeoutMs?: number): Promise<void> {
   providerAdmissionClosed = true;
   if (cachedProvider instanceof EmbeddingPool) {
-    // Workers get half the budget to finish in-flight work, leaving the rest to
-    // observe the exit of one that had to abandon it.
-    const graceMs =
-      timeoutMs === undefined ? undefined : Math.floor(timeoutMs / 2);
-    void trackProviderGenerationShutdown(cachedProvider.shutdown(graceMs));
+    void trackProviderGenerationShutdown(cachedProvider.shutdown(timeoutMs));
   }
   cachedProvider = null; // null (not undefined) → getProvider() returns null, won't create new
   await settleProviderGenerations(timeoutMs);

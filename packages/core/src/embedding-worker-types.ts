@@ -35,10 +35,6 @@ export interface EmbedRequest {
 /** Ask the worker to exit cleanly. */
 export interface ShutdownRequest {
   type: "shutdown";
-  /** How long an in-flight request may keep the worker alive. After that the
-   *  worker abandons it and exits as soon as its event loop is free, which is
-   *  never while a native ONNX call is on the stack. */
-  graceMs: number;
 }
 
 export type WorkerInbound = EmbedRequest | ShutdownRequest;
@@ -107,7 +103,15 @@ export interface InitNeedsWasm {
   error: string;
 }
 
+/** The worker runs on the WASM backend. Unlike a native ONNX call, WASM can be
+ *  interrupted, so the main thread may safely `terminate()` this worker while it
+ *  is busy. Posted before the model loads. */
+export interface UsingWasm {
+  type: "using-wasm";
+}
+
 export type WorkerOutbound =
+  | UsingWasm
   | EmbedStarted
   | EmbedResult
   | EmbedError
