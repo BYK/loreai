@@ -325,6 +325,21 @@ function uploadSentrySourcemap(stagingDirPath: string, mapPath: string): void {
 const fossilizeTarget = (t: CompileTarget): string =>
   t.startsWith("windows") ? t.replace("windows", "win") : t;
 
+/**
+ * Node release line embedded in each target's binary. Defaults to the newest
+ * LTS; list a target here only when that line breaks it.
+ *
+ * linux-arm64: Node 26.14.0 switched the official Linux builds to
+ * position-independent executables. Injecting the SEA blob into the arm64 PIE
+ * corrupts its dynamic symbol lookup, so every native addon fails to load
+ * ("undefined symbol: napi_create_error") and local embeddings are unavailable.
+ * Node 24 LTS is still a fixed-address executable and still gets security
+ * releases. Drop this once fossilize can inject into arm64 PIE binaries.
+ */
+const NODE_VERSION_BY_TARGET: Partial<Record<CompileTarget, string>> = {
+  "linux-arm64": "24",
+};
+
 async function runFossilize(
   targets: CompileTarget[],
   bundlePath: string,
@@ -367,7 +382,7 @@ async function runFossilize(
     try {
       await fossilize(
         {
-          nodeVersion: "lts",
+          nodeVersion: NODE_VERSION_BY_TARGET[target] ?? "lts",
           platforms: [fTarget],
           noBundle: true,
           holePunch: true,
