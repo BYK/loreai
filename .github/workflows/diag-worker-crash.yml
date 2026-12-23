@@ -1,0 +1,55 @@
+name: Diag worker crash (temporary)
+on:
+  push:
+    branches: [diag/worker-crash]
+permissions:
+  contents: read
+jobs:
+  loop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - uses: actions/cache/restore@v5
+        with:
+          path: .vendor-build
+          key: vendor-${{ hashFiles('packages/core/package.json', 'packages/gateway/script/vendor-embeddings.ts', 'packages/gateway/script/vendor-paths.ts', 'packages/gateway/script/vendor-sqlite-vec.ts') }}
+      - run: pnpm --filter @loreai/gateway run bundle
+      - name: Loop
+        env:
+          NODE_NO_WARNINGS: 1
+          LORE_LOCAL_MODEL_PATH: ${{ github.workspace }}/.vendor-build/.model-cache
+        run: |
+          cat /proc/sys/kernel/core_pattern
+          sudo mkdir -p /cores && sudo chmod 777 /cores
+          echo '/cores/core.%e.%p.sig%s' | sudo tee /proc/sys/kernel/core_pattern
+          sudo sysctl -w kernel.core_uses_pid=0 >/dev/null
+          ulimit -c unlimited
+          sudo apt-get install -y gdb >/dev/null 2>&1 || true
+          G=packages/gateway/test
+          F="$G/native-recall-parallel.test.ts $G/opencode-parent-state.test.ts $G/claude-usage-headers.test.ts $G/install-download.test.ts"
+          end=$((SECONDS+900)); n=0; bad=0
+          while [ $SECONDS -lt $end ]; do
+            n=$((n+1))
+            if ! pnpm exec vitest run $F --maxWorkers=2 --coverage.enabled --coverage.reporter=json --coverage.include=packages/core/src/config.ts > run.log 2>&1; then
+              bad=$((bad+1)); echo "=== FAIL at iteration $n"; tail -60 run.log; ls -la /cores
+              sudo dmesg | tail -15 || true
+              for c in /cores/core.*; do
+                [ -e "$c" ] || continue
+                gdb -batch -ex 'info threads' -ex 'bt 40' -ex 'thread apply all bt 14' "$(which node)" "$c" 2>/dev/null | cut -c1-260 | head -400
+                sudo rm -f "$c"
+              done
+              [ $bad -ge 2 ] && break
+            fi
+          done
+          echo "RESULT iterations=$n failures=$bad"
