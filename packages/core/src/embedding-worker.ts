@@ -842,6 +842,11 @@ port.on("message", (msg: WorkerInbound) => {
       shutdownRequested = true;
       queue.length = 0; // Drop queued (not in-flight) requests.
       maybeExit();
+      // An in-flight request that never settles (e.g. a stalled model download)
+      // must not keep this thread alive. Native ONNX calls are synchronous, so
+      // this timer cannot fire inside one: exiting here is safe, whereas an
+      // outside worker.terminate() can land mid-call and abort the process.
+      if (inflight > 0) setTimeout(() => process.exit(0), msg.graceMs);
       break;
   }
 });

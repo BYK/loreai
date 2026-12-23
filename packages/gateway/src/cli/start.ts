@@ -1201,9 +1201,9 @@ async function startGatewayLocked(
               embedding.settleDocumentEmbeds(drainMs).catch(recordFailure),
             ]);
 
-            // Disable new embedding workers before terminating the owned set.
-            // A rejected terminate() is a hard failure: do not close SQLite or
-            // erase discovery evidence while a native worker may still live.
+            // Disable new embedding workers before shutting down the owned set.
+            // An unconfirmed worker exit is a hard failure: do not close SQLite
+            // or erase discovery evidence while a native worker may still live.
             try {
               shutdownLock.assertOwned();
               await embedding.shutdownProvider(

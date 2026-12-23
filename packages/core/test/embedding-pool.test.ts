@@ -52,6 +52,7 @@ class FakeWorker extends EventEmitter {
   gotShutdown = false;
   terminated = false;
   exitOnShutdown = true;
+  throwOnShutdown = false;
   throwOnNextEmbed = false;
 
   postMessage(msg: unknown): void {
@@ -65,6 +66,7 @@ class FakeWorker extends EventEmitter {
       this.embedIds.push(m.id);
       this.embedTexts.push(m.texts ?? []);
     } else if (m.type === "shutdown") {
+      if (this.throwOnShutdown) throw new Error("worker already gone");
       this.gotShutdown = true;
       // A real worker drains + exits; mirror that so awaitWorkerShutdown resolves.
       if (this.exitOnShutdown) this.emit("exit", 0);
@@ -1764,7 +1766,7 @@ describe("EmbeddingPool dispatch (#999)", () => {
     await flush();
     fakes[0].completeAll();
     await warm;
-    fakes[0].exitOnShutdown = false;
+    fakes[0].throwOnShutdown = true;
     fakes[0].terminate = () =>
       Promise.reject(new Error("embedding terminate boom"));
 
@@ -1795,7 +1797,7 @@ describe("EmbeddingPool dispatch (#999)", () => {
     expect(shutdownDone).toBe(true);
   });
 
-  it("process shutdown propagates a failed prior-generation termination", async () => {
+  it("process shutdown stops waiting at its deadline for a worker that is still running", async () => {
     _setEmbedPoolSizeForTest(1);
     const fakes = installFakeWorkers();
     const warm = embed(["warm"], "document");
@@ -1803,6 +1805,24 @@ describe("EmbeddingPool dispatch (#999)", () => {
     fakes[0].completeAll();
     await warm;
     fakes[0].exitOnShutdown = false;
+
+    await expect(shutdownProvider(20)).rejects.toThrow(
+      "embedding worker did not exit before shutdown deadline",
+    );
+    expect(fakes[0].terminated).toBe(false);
+
+    fakes[0].exit();
+    await expect(shutdownProvider(1000)).resolves.toBeUndefined();
+  });
+
+  it("process shutdown propagates a failed prior-generation termination", async () => {
+    _setEmbedPoolSizeForTest(1);
+    const fakes = installFakeWorkers();
+    const warm = embed(["warm"], "document");
+    await flush();
+    fakes[0].completeAll();
+    await warm;
+    fakes[0].throwOnShutdown = true;
     fakes[0].terminate = () => Promise.reject(new Error("terminate boom"));
 
     const reset = resetProvider(10);

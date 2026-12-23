@@ -35,6 +35,10 @@ export interface EmbedRequest {
 /** Ask the worker to exit cleanly. */
 export interface ShutdownRequest {
   type: "shutdown";
+  /** How long an in-flight request may keep the worker alive. After that the
+   *  worker abandons it and exits as soon as its event loop is free, which is
+   *  never while a native ONNX call is on the stack. */
+  graceMs: number;
 }
 
 export type WorkerInbound = EmbedRequest | ShutdownRequest;

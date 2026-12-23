@@ -1,12 +1,15 @@
 /**
- * Tests for the bounded embedding-worker shutdown (awaitWorkerShutdown).
+ * Tests for embedding-worker shutdown (awaitWorkerShutdown).
  *
- * The real hazard: the worker can be mid-inference in an uninterruptible
- * single-threaded ONNX batch and never emit "exit", which used to hang process
- * shutdown indefinitely. These tests verify the cooperative path, the
- * force-terminate timeout path, and exit confirmation after a failed post —
- * all without spawning a real worker thread.
+ * The real hazard: a worker can be inside a synchronous native ONNX call when
+ * shutdown is requested. Terminating it from outside then aborts the whole
+ * process, so the worker has to end itself once that call returns. The real
+ * worker is exercised in a child process; the fakes cover the host's side.
  */
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { text } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
 import { describe, test, expect, vi } from "vitest";
 import { awaitWorkerShutdown } from "../src/embedding";
 import type { WorkerInbound } from "../src/embedding-worker-types";
@@ -41,21 +44,55 @@ function makeFakeWorker(opts: FakeOpts = {}) {
   return { worker, calls, emitExit: () => exitCb?.() };
 }
 
+const CHILD = fileURLToPath(
+  new URL("./fixtures/embedding-shutdown/child.mjs", import.meta.url),
+);
+
 describe("awaitWorkerShutdown", () => {
+  test.each([
+    ["native", "inside a native inference call"],
+    ["stall", "waiting on a model load that never settles"],
+  ])(
+    "exits a real worker without aborting the process: %s (%s)",
+    async (mode) => {
+      const child = spawn(process.execPath, [CHILD, mode], {
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 60_000,
+      });
+      const [stdout, stderr, [code, signal]] = await Promise.all([
+        text(child.stdout),
+        text(child.stderr),
+        once(child, "exit"),
+      ]);
+      expect({ code, signal, stdout }, stderr).toEqual({
+        code: 0,
+        signal: null,
+        stdout: "worker exited: 0\n",
+      });
+    },
+  );
+
   test("resolves on cooperative exit without terminating", async () => {
     const { worker, calls } = makeFakeWorker({ autoExit: true });
     await awaitWorkerShutdown(worker, 1000);
-    expect(calls.posted).toEqual([{ type: "shutdown" }]);
+    expect(calls.posted).toEqual([{ type: "shutdown", graceMs: 1000 }]);
     expect(calls.terminated).toBe(0);
   });
 
-  test("force-terminates when the worker never emits exit", async () => {
-    const { worker, calls } = makeFakeWorker(); // never auto-exits
-    const start = Date.now();
-    await awaitWorkerShutdown(worker, 20);
-    expect(Date.now() - start).toBeLessThan(1000);
-    expect(calls.posted).toEqual([{ type: "shutdown" }]);
-    expect(calls.terminated).toBe(1);
+  test("keeps waiting for a busy worker instead of terminating it", async () => {
+    const { worker, calls, emitExit } = makeFakeWorker(); // never auto-exits
+    let settled = false;
+    const shutdown = awaitWorkerShutdown(worker, 5).then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.posted).toEqual([{ type: "shutdown", graceMs: 5 }]);
+    expect(calls.terminated).toBe(0);
+    expect(settled).toBe(false);
+
+    emitExit();
+    await shutdown;
+    expect(calls.terminated).toBe(0);
   });
 
   test("confirms termination when postMessage throws", async () => {

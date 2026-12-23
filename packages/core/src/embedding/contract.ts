@@ -240,50 +240,39 @@ export interface ShutdownableWorker {
 }
 
 /**
- * Ask a worker to exit cooperatively, but never wait longer than `timeoutMs`: on timeout,
- * force-`terminate()` it.
+ * Ask a worker to exit and wait until it has. An in-flight request may delay
+ * the exit by up to `graceMs`, plus the rest of any native call already running.
+ *
+ * The worker enforces the grace period itself; we never `terminate()` a busy
+ * one. Native ONNX calls cannot be interrupted, and when the call returns into
+ * a terminated thread the addon throws an uncatchable `Napi::Error` that aborts
+ * the whole process. `terminate()` would not finish any sooner either, because
+ * it also has to wait for the call to return. Callers with a hard deadline must
+ * bound this promise themselves.
  */
 export function awaitWorkerShutdown(
   worker: ShutdownableWorker,
-  timeoutMs: number,
+  graceMs: number,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    let done = false;
-    let forceStarted = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(killTimer);
-      resolve();
-    };
-    const forceTerminate = (): void => {
-      if (done || forceStarted) return;
-      forceStarted = true;
-      void worker.terminate().then(finish, (cause: unknown) => {
-        if (done) return;
-        done = true;
-        clearTimeout(killTimer);
-        reject(
-          new Error("embedding worker termination was not confirmed", {
-            cause,
-          }),
-        );
-      });
-    };
-    // Hard cap: if the worker is mid-inference (an uninterruptible
-    // single-threaded ONNX batch) and never emits "exit", force-terminate it
-    // so process shutdown can't hang. Terminating is safe — all SQLite state
-    // lives on the main thread; the worker is stateless.
-    const killTimer = setTimeout(forceTerminate, Math.max(0, timeoutMs));
-    killTimer.unref?.();
-
-    worker.on("exit", finish);
+    worker.on("exit", () => resolve());
     try {
-      worker.postMessage({ type: "shutdown" } satisfies WorkerInbound);
+      worker.postMessage({
+        type: "shutdown",
+        graceMs: Math.max(0, graceMs),
+      } satisfies WorkerInbound);
     } catch {
-      // Posting can also fail during a termination race. Ask Node to terminate
-      // and use that promise as the authoritative exit confirmation.
-      forceTerminate();
+      // Posting can fail during a termination race. The worker cannot be asked
+      // to exit, so use Node's termination promise as the exit confirmation.
+      worker.terminate().then(
+        () => resolve(),
+        (cause: unknown) =>
+          reject(
+            new Error("embedding worker termination was not confirmed", {
+              cause,
+            }),
+          ),
+      );
     }
   });
 }
