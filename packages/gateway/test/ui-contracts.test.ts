@@ -90,10 +90,14 @@ beforeAll(async () => {
 
   const { startServer } = await import("../src/server");
   const { loadConfig } = await import("../src/config");
-  const { close, ensureProject, entities, ltm, temporal, db } =
+  const { close, embedding, ensureProject, entities, ltm, temporal, db } =
     await import("@loreai/core");
   closeDB = close;
   close();
+  // The recall and dedup fixtures record text-only results. The seeds below are
+  // embedded in the background, so a fast enough model load would otherwise add
+  // vector matches to them.
+  embedding._restoreProvider({ provider: null });
 
   SEEDED.projectPath = "/test/ui-contracts/project";
   SEEDED.projectId = ensureProject(SEEDED.projectPath, "ui-contracts");
@@ -583,7 +587,11 @@ describe("ui contracts against the real gateway", () => {
     await contractRoute(
       "recall.json",
       "/recall",
-      v1(["recall"], { q: "SQLite", path: SEEDED.projectPath, expand: false }),
+      v1(["recall"], {
+        q: "contracts",
+        path: SEEDED.projectPath,
+        expand: false,
+      }),
       recallResponse,
     );
   });
