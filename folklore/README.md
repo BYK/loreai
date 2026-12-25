@@ -13,7 +13,7 @@ folklore install
 ```
 
 It says what it will change and asks once. Then start `claude` or `codex` as you always do, and ask about something from
-an earlier session. `folklore uninstall` takes it all out again.
+an earlier session. `folklore uninstall` takes it out again, and asks before it deletes your history.
 
 It works beside the current `lore`: it has its own name and its own index, and never opens Lore's database.
 
@@ -21,8 +21,9 @@ It works beside the current `lore`: it has its own name and its own index, and n
 
 - **Reads the session files that the agents already write**, in `~/.claude`, `~/.codex` and Meh's `~/.meh/accounts`. What
   you told one agent, the others can find.
-- **Keeps a search index** in `~/.local/share/folklore`, which only your user can open. It has the text of your sessions,
-  including any secrets in them. A session stays in it after the agent deletes its own file.
+- **Keeps your history and a search index** in `~/.local/share/folklore`, which only your user can open. The history is
+  a compressed copy of the session files' own lines, including any secrets in them. It only grows: what an agent deletes
+  or rewrites stays, and an update makes the index again from it. `folklore uninstall --delete-history` deletes it.
 - **Adds one plugin** to both agents, with two tools: `recall` finds passages and `recall_read` shows what was said around
   one. At the start of a session, the agent hears how many earlier sessions the project has and the latest titles.
 - **Keeps projects apart.** A search stays in the current repository unless the agent or you ask for all. Clones and
@@ -55,5 +56,6 @@ recall at once there. Codex has to look for it with its tool search first, so me
 cargo test && cargo clippy --all-targets && cargo fmt --check
 ```
 
-`harness.rs` knows the two session formats, `index.rs` copies new lines into SQLite, `search.rs` ranks and prints,
+`harness.rs` knows the two session formats, `index.rs` copies new lines into the history and
+the index, `store.rs` has the tables, `search.rs` ranks and prints,
 `mcp.rs` serves agents and `install.rs` adds and removes the plugin.

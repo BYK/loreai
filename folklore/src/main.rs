@@ -23,7 +23,8 @@ Folklore: your coding agents remember their old sessions.
            [--all]             ... or every project's
   folklore read <number>       Read the conversation around a passage
   folklore status              What is indexed, and where it is
-  folklore uninstall [--yes]   Take it out again and delete the index
+  folklore uninstall [--yes]   Take it out again. Your history stays, unless you
+           [--delete-history]  ... want that deleted too
   folklore mcp                 The MCP server that agents start
 
 Everything stays on this computer. No account, key or model is used.";
@@ -61,7 +62,8 @@ fn run(args: &[String]) -> Result<()> {
         .map(String::as_str)
         .partition(|a| a.starts_with("--"));
     let allowed: &[&str] = match words.first() {
-        Some(&"install" | &"uninstall") => &["--yes"],
+        Some(&"install") => &["--yes"],
+        Some(&"uninstall") => &["--yes", "--delete-history"],
         Some(&"recall") => &["--all"],
         _ => &["--help", "--version"],
     };
@@ -78,7 +80,7 @@ fn run(args: &[String]) -> Result<()> {
         [] | ["help"] => println!("{HELP}"),
         ["mcp"] => mcp::serve()?,
         ["install"] => install_all(has("--yes"))?,
-        ["uninstall"] => uninstall_all(has("--yes"))?,
+        ["uninstall"] => uninstall_all(has("--yes"), has("--delete-history"))?,
         ["status"] => status()?,
         ["recall", query @ ..] if !query.is_empty() => {
             let scope = if has("--all") {
@@ -158,14 +160,15 @@ fn status() -> Result<()> {
     Ok(())
 }
 
-fn confirm(question: &str, yes: bool) -> Result<bool> {
+/// Pressing Enter gives the usual answer.
+fn confirm(question: &str, usual: bool, yes: bool) -> Result<bool> {
     if yes {
         return Ok(true);
     }
     if !std::io::stdin().is_terminal() {
         bail!("nobody is here to answer, so add --yes to agree");
     }
-    print!("{question} [Y/n] ");
+    print!("{question} {} ", if usual { "[Y/n]" } else { "[y/N]" });
     std::io::stdout().flush()?;
     let mut answer = String::new();
     // Nothing at all, as with Ctrl-D, is not a yes.
@@ -173,10 +176,10 @@ fn confirm(question: &str, yes: bool) -> Result<bool> {
         println!();
         return Ok(false);
     }
-    Ok(matches!(
-        answer.trim().to_lowercase().as_str(),
-        "" | "y" | "yes"
-    ))
+    Ok(match answer.trim().to_lowercase().as_str() {
+        "" => usual,
+        answer => matches!(answer, "y" | "yes"),
+    })
 }
 
 fn install_all(yes: bool) -> Result<()> {
@@ -192,11 +195,11 @@ fn install_all(yes: bool) -> Result<()> {
         println!("  - let Claude Code use recall without asking, in ~/.claude/settings.json");
     }
     println!(
-        "  - index your old sessions in {}\n\
-         Nothing leaves this computer, and `folklore uninstall` undoes all of it.\n",
+        "  - keep a searchable copy of your sessions in {}\n\
+         Nothing leaves this computer, and `folklore uninstall` takes it out again.\n",
         paths::data_dir().display()
     );
-    if !confirm("Go ahead?", yes)? {
+    if !confirm("Go ahead?", true, yes)? {
         println!("Nothing was changed.");
         return Ok(());
     }
@@ -242,15 +245,18 @@ fn install_all(yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn uninstall_all(yes: bool) -> Result<()> {
-    println!(
-        "This takes recall out of your agents and deletes {}.\n\
-         Your sessions themselves are not touched.\n",
-        paths::data_dir().display()
-    );
-    if !confirm("Go ahead?", yes)? {
+fn uninstall_all(yes: bool, mut delete_history: bool) -> Result<()> {
+    println!("This takes recall out of your agents. Their own session files are not touched.\n");
+    if !confirm("Go ahead?", true, yes)? {
         println!("Nothing was changed.");
         return Ok(());
+    }
+    if !yes && !delete_history {
+        println!(
+            "Your history can have sessions that your agents have deleted since, and then it is \
+             the only copy."
+        );
+        delete_history = confirm("Delete it too?", false, false)?;
     }
     let mut failed = false;
     for agent in install::agents() {
@@ -262,9 +268,15 @@ fn uninstall_all(yes: bool) -> Result<()> {
             }
         }
     }
-    install::remove_files()?;
+    install::remove_files(delete_history)?;
+    if !delete_history && store::path().exists() {
+        println!(
+            "Your history is still in {}. `folklore install` picks it up again.",
+            store::path().display()
+        );
+    }
     if failed {
-        bail!("the index is deleted, but the steps above did not work");
+        bail!("the steps above did not work, so an agent may still have the plugin");
     }
     println!("Done.");
     Ok(())

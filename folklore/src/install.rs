@@ -216,10 +216,13 @@ fn change_permission(settings: &mut Value, add: bool) -> bool {
 }
 
 /// Everything in the data folder is ours, so only remove what we know by name.
-pub fn remove_files() -> Result<()> {
+/// The history can hold sessions that the agents deleted, so it is a choice.
+pub fn remove_files(history: bool) -> Result<()> {
     let dir = paths::data_dir();
-    for name in ["index.db", "index.db-wal", "index.db-shm"] {
-        remove(fs::remove_file(dir.join(name)))?;
+    if history {
+        for name in ["index.db", "index.db-wal", "index.db-shm"] {
+            remove(fs::remove_file(dir.join(name)))?;
+        }
     }
     for name in ["bin", "plugin"] {
         remove(fs::remove_dir_all(dir.join(name)))?;

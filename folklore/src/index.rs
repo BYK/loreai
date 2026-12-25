@@ -1,10 +1,11 @@
-//! Copies new lines from session files into the index.
+//! Copies new lines from session files into the history and the index.
 use crate::harness::{self, Event, Harness, SessionFile};
 use crate::{project, text};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use ruzstd::encoding::CompressionLevel;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -41,12 +42,22 @@ pub fn refresh(
         .iter()
         .filter(|f| known.get(&key(&f.path)) != Some(&(f.size as i64, f.mtime_ms)))
         .collect();
+    // After an update of this program the index is empty, and the history fills it.
+    // That comes first, or the files would be added to the history once more.
+    let mut work: Vec<Work> = db
+        .prepare(
+            "SELECT id FROM history WHERE id NOT IN (SELECT history FROM indexed)
+             ORDER BY id DESC",
+        )?
+        .query_map([], |r| Ok(Work::History(r.get(0)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    work.extend(stale.into_iter().map(Work::File));
     let mut out = Outcome::default();
     let mut projects = HashMap::new();
     let mut done = 0;
-    while done < stale.len() {
+    while done < work.len() {
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            out.left = stale.len() - done;
+            out.left = work.len() - done;
             break;
         }
         // Many small commits make the search index slow to build, and one big one
@@ -54,9 +65,13 @@ pub fn refresh(
         // is read, so two agents that start together cannot add the same lines.
         let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let commit_at = Instant::now() + BATCH;
-        for file in &stale[done..] {
+        for item in &work[done..] {
             let mut step = tx.savepoint()?;
-            match index_file(&step, file, &mut projects) {
+            let result = match item {
+                Work::History(id) => index_history(&step, *id, &mut projects),
+                Work::File(file) => index_file(&step, file, &mut projects),
+            };
+            match result {
                 Ok(()) => out.changed += 1,
                 // One unreadable file must not hide the rest.
                 Err(_) => {
@@ -66,7 +81,7 @@ pub fn refresh(
             }
             step.commit()?;
             done += 1;
-            progress(done, stale.len());
+            progress(done, work.len());
             if Instant::now() >= commit_at {
                 break;
             }
@@ -74,6 +89,12 @@ pub fn refresh(
         tx.commit()?;
     }
     Ok(out)
+}
+
+enum Work<'a> {
+    /// A copy in the history that is not in the index.
+    History(i64),
+    File(&'a SessionFile),
 }
 
 fn key(path: &Path) -> String {
@@ -121,6 +142,7 @@ struct FileRow {
     offset: u64,
     tail: i64,
     session: Option<i64>,
+    history: Option<i64>,
     ignored: bool,
 }
 
@@ -132,14 +154,15 @@ fn index_file(
     let key = key(&file.path);
     let row = tx
         .query_row(
-            "SELECT offset, tail, session, ignored FROM files WHERE path = ?",
+            "SELECT offset, tail, session, history, ignored FROM files WHERE path = ?",
             [&key],
             |r| {
                 Ok(FileRow {
                     offset: r.get::<_, i64>(0)? as u64,
                     tail: r.get(1)?,
                     session: r.get(2)?,
-                    ignored: r.get(3)?,
+                    history: r.get(3)?,
+                    ignored: r.get(4)?,
                 })
             },
         )
@@ -148,17 +171,16 @@ fn index_file(
         offset: 0,
         tail: hash(&[]),
         session: None,
+        history: None,
         ignored: false,
     };
     let mut row = row.unwrap_or(fresh);
     let bytes = match read_new(&file.path, row.offset, row.tail)? {
         Some(bytes) => bytes,
         None => {
-            // Rewritten: forget its passages and read it from the start.
-            if let Some(session) = row.session {
-                tx.execute("DELETE FROM passages WHERE session = ?", [session])?;
-                tx.execute("UPDATE sessions SET title = NULL WHERE id = ?", [session])?;
-            }
+            // Rewritten: read it from the start as a new copy. What it no longer
+            // has stays, since that is what people look for later.
+            row.history = None;
             row.offset = 0;
             row.tail = hash(&[]);
             read_new(&file.path, 0, row.tail)?.unwrap_or_default()
@@ -166,31 +188,21 @@ fn index_file(
     };
     // The last line may still be being written.
     let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let mut session = Session {
-        harness: file.harness,
-        row: row.session,
-        ignored: row.ignored,
-        id: None,
-        cwd: None,
-        remote: None,
-        title: None,
-        first_words: None,
-        first_at: i64::MAX,
-        last_at: 0,
-        waiting: Vec::new(),
-    };
-    for line in bytes[..end].split(|&b| b == b'\n') {
-        if session.ignored {
-            break;
-        }
-        if let Ok(line) = serde_json::from_slice::<Value>(line) {
-            for event in harness::parse_line(file.harness, &line) {
-                session.take(event);
-            }
-        }
-    }
+    let mut session = Session::new(file.harness, row.session, row.ignored);
+    session.read(&bytes[..end]);
     let ignored = session.ignored;
-    let session = session.save(tx, projects)?;
+    let session = session.save(tx, projects, row.history.is_none())?;
+    let history = match session {
+        Some(_) => {
+            let id = match row.history {
+                Some(id) => id,
+                None => new_copy(tx, &key, file.harness)?,
+            };
+            add_part(tx, id, row.offset, &bytes[..end])?;
+            Some(id)
+        }
+        None => None,
+    };
     let offset = row.offset + end as u64;
     let tail = if end == 0 {
         row.tail
@@ -206,8 +218,8 @@ fn index_file(
         _ => (offset, tail),
     };
     tx.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime, offset, tail, session, ignored)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO files (path, size, mtime, offset, tail, session, history, ignored)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             key,
             file.size as i64,
@@ -215,9 +227,72 @@ fn index_file(
             offset as i64,
             tail,
             session,
+            history,
             ignored
         ],
     )?;
+    Ok(())
+}
+
+fn new_copy(tx: &Connection, key: &str, harness: Harness) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO history (path, copy, harness)
+         VALUES (?1, (SELECT coalesce(max(copy), 0) + 1 FROM history WHERE path = ?1), ?2)",
+        params![key, harness.id()],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute("INSERT INTO indexed (history) VALUES (?)", [id])?;
+    Ok(id)
+}
+
+fn add_part(tx: &Connection, history: i64, offset: u64, lines: &[u8]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let data = ruzstd::encoding::compress_to_vec(lines, CompressionLevel::Fastest);
+    tx.prepare_cached("INSERT INTO history_parts (history, offset, data) VALUES (?, ?, ?)")?
+        .execute(params![history, offset as i64, data])?;
+    Ok(())
+}
+
+/// Puts a copy from the history back into the index, without its session file.
+fn index_history(
+    tx: &Connection,
+    id: i64,
+    projects: &mut HashMap<String, project::Project>,
+) -> Result<()> {
+    // Another agent may have done it since we made our list.
+    if tx.execute("INSERT OR IGNORE INTO indexed (history) VALUES (?)", [id])? == 0 {
+        return Ok(());
+    }
+    let (path, harness, is_latest): (String, String, bool) = tx.query_row(
+        "SELECT path, harness, copy = (SELECT max(copy) FROM history WHERE path = h.path)
+         FROM history h WHERE id = ?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let harness = Harness::from_id(&harness).context("from an agent this version cannot read")?;
+    let mut bytes = Vec::new();
+    let mut parts =
+        tx.prepare_cached("SELECT data FROM history_parts WHERE history = ? ORDER BY offset")?;
+    let mut parts = parts.query([id])?;
+    while let Some(part) = parts.next()? {
+        ruzstd::decoding::StreamingDecoder::new(part.get_ref(0)?.as_blob()?)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .read_to_end(&mut bytes)?;
+    }
+    let mut session = Session::new(harness, None, false);
+    session.read(&bytes);
+    let session = session.save(tx, projects, true)?;
+    if is_latest && session.is_some() {
+        let tail = &bytes[bytes.len() - bytes.len().min(TAIL_BYTES as usize)..];
+        // The size matches no file, so the next look checks for new lines.
+        tx.execute(
+            "INSERT OR REPLACE INTO files (path, size, mtime, offset, tail, session, history)
+             VALUES (?, -1, 0, ?, ?, ?, ?)",
+            params![path, bytes.len() as i64, hash(tail), session, id],
+        )?;
+    }
     Ok(())
 }
 
@@ -254,6 +329,35 @@ struct Session {
 }
 
 impl Session {
+    fn new(harness: Harness, row: Option<i64>, ignored: bool) -> Self {
+        Session {
+            harness,
+            row,
+            ignored,
+            id: None,
+            cwd: None,
+            remote: None,
+            title: None,
+            first_words: None,
+            first_at: i64::MAX,
+            last_at: 0,
+            waiting: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, lines: &[u8]) {
+        for line in lines.split(|&b| b == b'\n') {
+            if self.ignored {
+                break;
+            }
+            if let Ok(line) = serde_json::from_slice::<Value>(line) {
+                for event in harness::parse_line(self.harness, &line) {
+                    self.take(event);
+                }
+            }
+        }
+    }
+
     fn take(&mut self, event: Event) {
         match event {
             Event::Ignore => {
@@ -290,10 +394,14 @@ impl Session {
         }
     }
 
+    /// Adds what was read to the index. A file that is read from its start can
+    /// repeat a session that is known from an earlier copy or another path, and
+    /// then only what is new in it is added.
     fn save(
         self,
         tx: &Connection,
         projects: &mut HashMap<String, project::Project>,
+        from_start: bool,
     ) -> Result<Option<i64>> {
         if self.ignored {
             return Ok(None);
@@ -306,10 +414,14 @@ impl Session {
         let row = match (self.row, &self.id, &self.cwd) {
             (Some(row), ..) => row,
             (None, Some(id), Some(cwd)) if !self.waiting.is_empty() => {
-                let mut project = projects
-                    .entry(cwd.clone())
-                    .or_insert_with(|| project::resolve(Path::new(cwd)))
-                    .clone();
+                let mut project = match projects.get(cwd) {
+                    Some(project) => project.clone(),
+                    None => {
+                        let project = project_of(tx, cwd)?;
+                        projects.insert(cwd.clone(), project.clone());
+                        project
+                    }
+                };
                 // Codex records the remote, which still works once the folder is gone.
                 if let Some(remote) = &self.remote {
                     project.key.clone_from(remote);
@@ -322,12 +434,7 @@ impl Session {
                     )
                     .optional()?;
                 match found {
-                    // The same session under another path, such as an archived one:
-                    // this file has all of it.
-                    Some(row) => {
-                        tx.execute("DELETE FROM passages WHERE session = ?", [row])?;
-                        row
-                    }
+                    Some(row) => row,
                     None => {
                         tx.execute(
                             "INSERT INTO sessions
@@ -355,11 +462,50 @@ impl Session {
              WHERE id = ?4",
             params![self.title, self.first_words, self.last_at, row],
         )?;
+        let known: HashSet<(String, String)> = if from_start {
+            tx.prepare_cached("SELECT kind, text FROM passages WHERE session = ?")?
+                .query_map([row], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            HashSet::new()
+        };
         let mut insert = tx
             .prepare_cached("INSERT INTO passages (session, kind, at, text) VALUES (?, ?, ?, ?)")?;
-        for (kind, at, text) in &self.waiting {
+        for (kind, at, text) in self.waiting {
+            let passage = (kind.id().to_string(), text);
+            if known.contains(&passage) {
+                continue;
+            }
+            let (_, text) = passage;
             insert.execute(params![row, kind.id(), at, text])?;
         }
         Ok(Some(row))
     }
+}
+
+/// The project of a folder. Worktrees and repositories get deleted, so what was
+/// found while it was there is kept.
+fn project_of(tx: &Connection, cwd: &str) -> Result<project::Project> {
+    let path = Path::new(cwd);
+    if !path.exists() {
+        let known = tx
+            .query_row(
+                "SELECT project, root FROM folders WHERE cwd = ?",
+                [cwd],
+                |r| {
+                    Ok(project::Project {
+                        key: r.get(0)?,
+                        root: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        return Ok(known.unwrap_or_else(|| project::resolve(path)));
+    }
+    let project = project::resolve(path);
+    tx.execute(
+        "INSERT OR REPLACE INTO folders (cwd, project, root) VALUES (?, ?, ?)",
+        params![cwd, project.key, project.root],
+    )?;
+    Ok(project)
 }

@@ -258,15 +258,23 @@ fn follows_files_as_they_grow_and_when_they_are_rewritten() {
     );
     assert!(home.run("widgets", &["status"]).contains("2 passages"));
 
-    // A rewritten file replaces what was indexed, also when it is longer.
+    // A rewritten file adds what is new, and what it dropped can still be found.
     let long = "beta ".repeat(200);
     let turns = [("user", long.as_str()), ("user", "alpha three")];
     fs::write(&file, claude_lines(&home.path("widgets"), "c1", &turns)).unwrap();
     let out = home.run("widgets", &["recall", "alpha"]);
     assert!(
-        out.contains("alpha three") && !out.contains("alpha one"),
+        out.contains("alpha three") && out.contains("alpha one"),
         "{out}"
     );
+    // The same text in the new copy is not a second passage.
+    fs::write(
+        &file,
+        claude_lines(&home.path("widgets"), "c1", &turns[1..]),
+    )
+    .unwrap();
+    let out = home.run("widgets", &["recall", "alpha", "three"]);
+    assert_eq!(out.matches("User: alpha three").count(), 1, "{out}");
 
     // A deleted file stays in memory, since Claude Code deletes old sessions.
     fs::remove_file(&file).unwrap();
@@ -274,6 +282,70 @@ fn follows_files_as_they_grow_and_when_they_are_rewritten() {
         home.run("widgets", &["recall", "alpha"])
             .contains("alpha three")
     );
+}
+
+#[test]
+fn an_update_makes_the_index_again_without_the_session_files() {
+    let home = Home::new();
+    let file = home.claude_file("c1");
+    home.claude("widgets", "c1", &[("user", "alpha one")]);
+    home.run("widgets", &["status"]);
+    home.claude("widgets", "c1", &[("user", "alpha two")]);
+    home.run("widgets", &["status"]);
+    let other = claude_lines(&home.path("widgets"), "c1", &[("user", "alpha three")]);
+    fs::write(&file, &other).unwrap();
+    home.claude("widgets", "c2", &[("user", "alpha four")]);
+    home.run("widgets", &["status"]);
+
+    // The next version finds an old index. One session file is gone and one has
+    // grown.
+    let db = rusqlite::Connection::open(home.path(".local/share/folklore/index.db")).unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    drop(db);
+    fs::remove_file(&file).unwrap();
+    home.claude("widgets", "c2", &[("user", "alpha five")]);
+
+    for _ in 0..2 {
+        let out = home.run("gadgets", &["recall", "--all", "alpha"]);
+        for word in ["one", "two", "three", "four", "five"] {
+            let line = format!("User: alpha {word}");
+            assert_eq!(out.matches(&line).count(), 1, "{line} in {out}");
+        }
+        let out = home.run("gadgets", &["status"]);
+        assert!(
+            out.contains("2 sessions") && out.contains("5 passages"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn sessions_keep_their_project_when_its_folder_is_gone() {
+    let home = Home::new();
+    home.claude("widgets", "c1", &[("user", "theta")]);
+    home.run("widgets", &["status"]);
+    let db = rusqlite::Connection::open(home.path(".local/share/folklore/index.db")).unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    drop(db);
+    fs::remove_dir_all(home.path("widgets")).unwrap();
+    let out = home.run("gadgets", &["recall", "--all", "theta"]);
+    assert!(out.contains("github.com/acme/widgets"), "{out}");
+}
+
+#[test]
+fn uninstall_keeps_the_history_unless_told_otherwise() {
+    let home = Home::new();
+    home.claude("widgets", "c1", &[("user", "iota")]);
+    home.run("widgets", &["status"]);
+    fs::remove_file(home.claude_file("c1")).unwrap();
+    let out = home.run("widgets", &["uninstall", "--yes"]);
+    assert!(out.contains("Your history is still in"), "{out}");
+    assert!(
+        home.run("widgets", &["recall", "iota"])
+            .contains("User: iota")
+    );
+    home.run("widgets", &["uninstall", "--yes", "--delete-history"]);
+    assert!(!home.path(".local/share/folklore").exists());
 }
 
 #[test]

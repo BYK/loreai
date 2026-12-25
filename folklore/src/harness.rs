@@ -33,11 +33,12 @@ impl Harness {
         }
     }
 
-    pub fn from_id(id: &str) -> &'static str {
-        Harness::ALL
-            .iter()
-            .find(|h| h.id() == id)
-            .map_or("Unknown", |h| h.name())
+    pub fn from_id(id: &str) -> Option<Harness> {
+        Harness::ALL.into_iter().find(|h| h.id() == id)
+    }
+
+    pub fn name_of(id: &str) -> &'static str {
+        Harness::from_id(id).map_or("Unknown", Harness::name)
     }
 }
 

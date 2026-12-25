@@ -1,5 +1,8 @@
-//! The index: one SQLite file, private to the user, that can be rebuilt from
-//! the session files at any time.
+//! One SQLite file, private to the user, with two parts.
+//!
+//! The history is a copy of the session files' own lines. Agents delete old
+//! sessions and rewrite others, so it can be the only copy: it only grows, and no
+//! update of this program may drop it. The index is made from it and can go.
 use crate::paths;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -7,10 +10,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Bump when the layout or the parsing changes. The index is then rebuilt.
-const VERSION: i64 = 1;
+/// Bump when the index or the parsing changes. The index is then made again from
+/// the history.
+const VERSION: i64 = 2;
 
-const SCHEMA: &str = "
+/// Change these tables only in ways that keep every row.
+const HISTORY: &str = "
+CREATE TABLE IF NOT EXISTS history (
+  id      INTEGER PRIMARY KEY,
+  path    TEXT NOT NULL,      -- without .zst
+  copy    INTEGER NOT NULL,   -- goes up when the file is rewritten
+  harness TEXT NOT NULL,
+  UNIQUE (path, copy)
+);
+CREATE TABLE IF NOT EXISTS history_parts (
+  history INTEGER NOT NULL REFERENCES history (id),
+  offset  INTEGER NOT NULL,   -- where it starts in the file
+  data    BLOB NOT NULL,      -- whole lines, as zstd
+  PRIMARY KEY (history, offset)
+);
+CREATE TABLE IF NOT EXISTS folders (
+  cwd     TEXT PRIMARY KEY,   -- which project it was, for when it is gone
+  project TEXT NOT NULL,
+  root    TEXT NOT NULL
+);
+";
+
+const INDEX: &str = "
+CREATE TABLE indexed (history INTEGER PRIMARY KEY);
 CREATE TABLE files (
   path    TEXT PRIMARY KEY,   -- without .zst, so compressing a file keeps its row
   size    INTEGER NOT NULL,
@@ -18,6 +45,7 @@ CREATE TABLE files (
   offset  INTEGER NOT NULL,   -- bytes already indexed, always at a line start
   tail    INTEGER NOT NULL,   -- hash of what is just before offset
   session INTEGER,            -- NULL until the session has an ID
+  history INTEGER,            -- NULL as long as session is
   ignored INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE sessions (
@@ -89,9 +117,11 @@ fn migrate(db: &mut Connection) -> Result<()> {
     if found < VERSION {
         tx.execute_batch(
             "DROP TABLE IF EXISTS passages_fts; DROP TABLE IF EXISTS passages;
-             DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS files;",
+             DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS files;
+             DROP TABLE IF EXISTS indexed;",
         )?;
-        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(HISTORY)?;
+        tx.execute_batch(INDEX)?;
         tx.pragma_update(None, "user_version", VERSION)?;
     }
     tx.commit()?;
