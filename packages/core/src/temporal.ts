@@ -495,10 +495,16 @@ export function store(input: {
   parts: LorePart[];
   legacySourceID?: string;
   legacySourceIDs?: readonly string[];
+  /** When to embed the message, if at all. Defaults to `"live"`. */
+  embedding?: "live" | "backfill" | "none";
 }): string | undefined {
   const pid = ensureProject(input.projectPath);
   const content = partsToText(input.parts);
   if (!content.trim()) return;
+  const enqueue = (id: string): void => {
+    const priority = input.embedding ?? "live";
+    if (priority !== "none") enqueueTemporalEmbedding(id, content, priority);
+  };
 
   const storageId = resolveMessageId(
     pid,
@@ -532,7 +538,7 @@ export function store(input: {
         );
       if (existing.content !== content) {
         invalidateTemporalEmbedding(storageId);
-        enqueueTemporalEmbedding(storageId, content);
+        enqueue(storageId);
         // A user-message edit can change the session's derived title — drop
         // its cached session_meta row so the next list re-derives (#1921).
         if (input.info.role === "user") {
@@ -546,7 +552,7 @@ export function store(input: {
         !hasTemporalEmbedding(storageId) ||
         hasPendingHistoricalTemporalEmbedding(storageId, pid)
       ) {
-        enqueueTemporalEmbedding(storageId, content);
+        enqueue(storageId);
       }
       return;
     }
@@ -567,7 +573,7 @@ export function store(input: {
         input.info.time.created,
         messageMetadata(input.info, input.parts),
       );
-    enqueueTemporalEmbedding(storageId, content);
+    enqueue(storageId);
   });
   return storageId;
 }
@@ -1014,6 +1020,9 @@ export function search(input: {
   }
 }
 
+/** Prefix of the `source_id` of messages that come from session files. */
+export const SESSION_FILE_SOURCE = "file:";
+
 export type ScoredTemporalMessage = TemporalMessage & { rank: number };
 
 /**
@@ -1028,9 +1037,17 @@ export async function searchScored(input: {
   /** IDF weights from `termIDF()` — when provided, the relaxed cascade
    *  drops common terms first instead of short ones. */
   termWeights?: Map<string, number>;
+  /** Sessions the caller already has in context. */
+  excludeSessionIDs?: readonly string[];
 }): Promise<ScoredTemporalMessage[]> {
   const pid = ensureProject(input.projectPath);
   const limit = input.limit ?? 20;
+  // The files of resumed and forked sessions repeat what was said before.
+  const candidates = limit * 3;
+  const excluded = input.excludeSessionIDs ?? [];
+  const notExcluded = excluded.length
+    ? `AND m.session_id NOT IN (${excluded.map(() => "?").join(", ")})`
+    : "";
 
   // Lean column list (NOT `m.*`): the `embedding` BLOB must never cross the
   // read-worker boundary (read-job contract in read-job.ts), and selecting it
@@ -1047,7 +1064,7 @@ export async function searchScored(input: {
                m.distilled, m.created_at, m.metadata, rank
        FROM temporal_fts f
        CROSS JOIN temporal_messages m ON m.rowid = f.rowid
-       WHERE f.content MATCH ? AND m.project_id = ?
+       WHERE f.content MATCH ? AND m.project_id = ? ${notExcluded}
        ORDER BY rank LIMIT ?`;
 
   try {
@@ -1055,14 +1072,21 @@ export async function searchScored(input: {
       input.query,
       async (matchExpr) => {
         const params = input.sessionID
-          ? [matchExpr, pid, input.sessionID, limit]
-          : [matchExpr, pid, limit];
+          ? [matchExpr, pid, input.sessionID, candidates]
+          : [matchExpr, pid, ...excluded, candidates];
         // Staleness-tolerant FTS scan over the largest table (temporal_messages)
         // — the real 3.5–7.5s main-thread blocker (#966 B). Offload it; a worker
         // timeout aborts the cascade (null) instead of re-blocking the loop.
         const rows = await offloadAllOrTimeout(ftsSQL, params);
         if (isReadJobFailure(rows)) return null;
-        return rows as ScoredTemporalMessage[];
+        const seen = new Set<string>();
+        return (rows as ScoredTemporalMessage[])
+          .filter(
+            ({ source_id, content }) =>
+              !source_id?.startsWith(SESSION_FILE_SOURCE) ||
+              (!seen.has(content) && seen.add(content)),
+          )
+          .slice(0, limit);
       },
       input.termWeights,
     );

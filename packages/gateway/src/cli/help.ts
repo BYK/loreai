@@ -36,6 +36,9 @@ Commands:
   import              Import knowledge from prior AI agent conversations
   data <subcommand>   Manage stored data (list, show, clear, delete)
   recall <query>      Search project memory from the command line
+  connect             Give Claude Code, Codex and Meh recall from your earlier
+                       sessions, without a gateway (\`--remove\` undoes it)
+  mcp                 Serve recall to an MCP client over stdio
   log [<id>]          Show knowledge version history (an entry's timeline, or
                        recent changes across the project)
   diff <id>           Show what changed between two versions of a knowledge entry

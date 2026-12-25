@@ -44,6 +44,8 @@ import {
   isRecallDetailRef,
   isValidRecallId,
   isValidRecallQuery,
+  MAX_RECALL_BATCH_IDS,
+  MAX_RECALL_DETAIL_CHARS,
   MAX_RECALL_ID_CHARS,
 } from "./recall-limits";
 import {
@@ -56,6 +58,8 @@ import { inline } from "./markdown";
 export {
   isRecallDetailRef,
   isValidRecallId,
+  MAX_RECALL_BATCH_IDS,
+  MAX_RECALL_DETAIL_CHARS,
   MAX_RECALL_ID_CHARS,
 } from "./recall-limits";
 
@@ -110,6 +114,11 @@ export type RecallInput = {
   projectPath: string;
   /** Current session ID — required when `scope === "session"`. */
   sessionID?: string;
+  /**
+   * Sessions to leave out, because the caller already has them in context.
+   * Has no effect on `scope: "session"`.
+   */
+  excludeSessionIDs?: readonly string[];
   /** Whether to include long-term knowledge results. Default `true`. */
   knowledgeEnabled?: boolean;
   /** Add opaque, request-session-bound handles for truncated agent-tool results. */
@@ -200,11 +209,8 @@ const recallDetailRefs = new TenantBoundExpiringStore<RecallDetailRef>(
   new Map([[LOCAL_TENANT_ID, MAX_RECALL_DETAIL_REFS]]),
 );
 
-/** Keep one tool call bounded while allowing known source details to be batched. */
-export const MAX_RECALL_BATCH_IDS = 8;
 /** Bound untrusted tool IDs before they are interpolated into a result. */
 export const DEFAULT_RECALL_DETAIL_CHARS = 12_000;
-export const MAX_RECALL_DETAIL_CHARS = 16_000;
 export const MAX_RECALL_BATCH_CHARS = 32_000;
 /** Keep entity drill-down metadata useful without allowing unbounded fan-out. */
 const MAX_RECALL_ENTITY_ALIASES = 8;
@@ -1163,6 +1169,7 @@ export async function searchRecall(
               query: q,
               sessionID: scope === "session" ? sessionID : undefined,
               limit,
+              excludeSessionIDs: input.excludeSessionIDs,
               termWeights: idfWeights,
             }),
           )),
@@ -1760,6 +1767,18 @@ export async function searchRecall(
       if (input.signal?.aborted) throw input.signal.reason;
       reportRecallDiagnostic(
         "recall: entity-graph expansion failed (non-fatal)",
+      );
+    }
+  }
+
+  // The vector and distillation searches do not know about excluded sessions.
+  if (scope !== "session" && input.excludeSessionIDs?.length) {
+    const excluded = new Set(input.excludeSessionIDs);
+    for (const list of allRrfLists) {
+      list.items = list.items.filter(
+        ({ source, item }) =>
+          (source !== "temporal" && source !== "distillation") ||
+          !excluded.has(item.session_id),
       );
     }
   }
@@ -2808,16 +2827,4 @@ export const RECALL_TOOL_DESCRIPTION =
   '\n\nYour context contains references in the format (prefix:id) — e.g. (d:abc123) for distillations, (t:abc123) for messages. These appear in distillation headers and tool result placeholders. A truncated search result includes an opaque `r:` detail ref; pass it as `id` to inspect that result without exposing its source ID. Source IDs already visible in your context can also be passed to `id`, or several can be batched with `ids`. `id` and `ids` are mutually exclusive and ignore `query`. Detail output is bounded: when a result reports a remaining offset, call `id` again with `detailOffset` to retrieve the next range. Distillations marked "lossy" have lost specific details — use IDs to drill down.' +
   '\n\nNever write recall status text (like "📚 Searching…" or "📚 Fetching…") yourself — these are injected by the system automatically when you use this tool.';
 
-/** Standard parameter descriptions reused by each host adapter. */
-export const RECALL_PARAM_DESCRIPTIONS = {
-  query:
-    "What to search for — be specific. Include keywords, file names, or concepts.",
-  scope:
-    "Search scope: 'all' (default) searches everything, 'session' searches current session only, 'project' searches all sessions in this project, 'knowledge' searches only long-term knowledge.",
-  id: "Fetch full content using a source-prefixed ID already visible in context or the opaque r: detail ref printed beside a truncated result. A detail ref only works in the project and session that produced it, and expires after 30 minutes or process restart. When id is provided, query is ignored.",
-  ids: "Fetch details for up to 8 already-known source IDs in their listed order. Duplicate/alias sources are returned once. Mutually exclusive with id; query is ignored.",
-  detailOffset:
-    "For a single id detail only: the character offset reported by a truncated prior result. Starts at 0.",
-  detailLimit:
-    "For a single id detail only: maximum characters to return. Use the default unless a smaller range is sufficient.",
-};
+export { RECALL_PARAM_DESCRIPTIONS } from "./recall-tool-schema";

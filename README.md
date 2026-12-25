@@ -64,6 +64,16 @@ lore run
 
 To remove Lore, run `lore uninstall` (preserves your memory database) or inspect a full data removal with `lore uninstall --purge --dry-run`. See the [uninstall documentation](https://withlore.ai/docs/install/#uninstall) for every installed/runtime path and package-manager cleanup.
 
+### Without a gateway
+
+Keep starting Claude Code, Codex and [Meh](https://github.com/dcramer/meh) the way you do now, and give them one shared memory:
+
+```bash
+lore connect            # lore connect --remove takes it out again
+```
+
+This adds a small plugin with a `lore_recall` tool to Claude Code and Codex, and prints the command to add in Meh under Settings > Connectors. Lore then reads the session files that the agents already write to your disk. There is no proxy, account or API key, and your sign-ins stay as they are. Recall then searches by words. Search by meaning, context management and distillation need the gateway.
+
 ## How it works
 
 Lore is a transparent HTTP proxy that sits between an AI harness and its upstream LLM provider. Every supported harness already speaks a standard LLM HTTP API (Anthropic's `/v1/messages`, OpenAI's `/v1/chat/completions`, Codex's `/v1/codex/responses`); Lore redirects those requests to its own gateway, where the conversation is parsed, persisted, and transformed before being forwarded to the real upstream.

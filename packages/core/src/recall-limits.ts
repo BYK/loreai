@@ -1,5 +1,8 @@
 export const MAX_RECALL_QUERY_CHARS = 512;
 export const MAX_RECALL_ID_CHARS = 256;
+/** Keep one tool call bounded while allowing known source details to be batched. */
+export const MAX_RECALL_BATCH_IDS = 8;
+export const MAX_RECALL_DETAIL_CHARS = 16_000;
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

@@ -2721,6 +2721,13 @@ export async function commandUninstall(
     return;
   }
 
+  // Otherwise the agents would keep trying to start a program that is gone.
+  const { disconnect, isConnected } = await import("./connect");
+  if (isConnected()) {
+    for (const { agent, ok, error } of (await disconnect()).agents)
+      if (!ok) console.error(`[lore] ${agent} still has the plugin: ${error}`);
+  }
+
   const {
     prevalidateSetupUndo,
     reconcileSetupExternalEffects,

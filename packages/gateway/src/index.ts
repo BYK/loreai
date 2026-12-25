@@ -45,6 +45,8 @@ export type { GatewayHandle, StartOptions } from "./cli/start";
 
 export { runCli } from "./cli/cli";
 export { _cli } from "./cli/main";
+// For dist/mcp.cjs, which starts without this bundle and then loads it.
+export { startRecallEngine } from "./cli/mcp-engine";
 
 // ---------------------------------------------------------------------------
 // Direct execution — `bun run src/index.ts` (or tsx) still works as before

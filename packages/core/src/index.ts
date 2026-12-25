@@ -509,3 +509,18 @@ export {
   SOURCE_WINDOW_MAX_BYTES,
   SOURCE_WINDOW_MAX_SESSIONS,
 } from "./source-window-store";
+
+export {
+  acquireSessionImportLease,
+  claudeConfigDir,
+  codexHome,
+  findSessionFiles,
+  importSessionFiles,
+  mehHome,
+  releaseSessionImportLease,
+  sessionProjectPath,
+  sessionsInDirectory,
+  storedSessionID,
+  type SessionFile,
+  type SessionImportResult,
+} from "./session-files";

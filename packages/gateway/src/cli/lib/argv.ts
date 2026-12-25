@@ -43,6 +43,8 @@ export const STRICLI_ROUTES: ReadonlySet<string> = new Set([
   "entity",
   "data",
   "recall",
+  "connect",
+  "mcp",
   "uninstall",
 ]);
 
@@ -85,6 +87,8 @@ export const KNOWN_ROOT_COMMANDS: ReadonlySet<string> = new Set([
   "doctor",
   "data",
   "recall",
+  "connect",
+  "mcp",
   "lint",
   "log",
   "diff",

@@ -65,6 +65,16 @@ async function main(): Promise<void> {
   (globalThis as Record<string, unknown>).__LORE_VECTOR_WORKER_SOURCE__ =
     Buffer.from(vectorWorkerData).toString("utf8");
 
+  // An agent waits for this one, and it does not use the embedding model.
+  if (process.argv[2] === "mcp" && process.argv.length === 3) {
+    const { serveMcp } = await import("./mcp");
+    const { safeExit } = await import("./exit");
+    await serveMcp(async () =>
+      (await import("./mcp-engine")).startRecallEngine(),
+    );
+    safeExit(0);
+  }
+
   // ---------------------------------------------------------------------------
   // 2. Vendor model materialization
   // ---------------------------------------------------------------------------

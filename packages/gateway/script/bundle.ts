@@ -20,6 +20,7 @@ import * as esbuild from "esbuild";
 import { buildVersion } from "./build-version";
 import {
   copyFileSync,
+  existsSync,
   rmSync,
   mkdirSync,
   writeFileSync,
@@ -29,7 +30,7 @@ import {
 import { execSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PLACEHOLDER_DEBUG_ID, injectDebugId } from "./debug-id";
 import { findOrtWebDir } from "./ort-web-plugin";
 import { ortNpmDualPlugin } from "./ort-npm-plugin";
@@ -130,6 +131,47 @@ await esbuild.build({
     LORE_CLI_VERSION: JSON.stringify(cliVersion),
     __SENTRY_DEBUG_ID__: JSON.stringify(PLACEHOLDER_DEBUG_ID),
   },
+});
+
+// ---------------------------------------------------------------------------
+// MCP server — dist/mcp.cjs
+// ---------------------------------------------------------------------------
+// Agents start `lore mcp` with every session and do not wait for it. It answers
+// their first questions from this small file, and then loads index.cjs. Only the
+// parts of @loreai/core that it names are included.
+
+const coreSource = join(repoRoot, "packages", "core", "src");
+
+await esbuild.build({
+  entryPoints: [join(packageDir, "src/cli/mcp.ts")],
+  bundle: true,
+  format: "cjs",
+  target: "node22",
+  platform: "node",
+  conditions: ["node"],
+  external,
+  outfile: join(distDir, "mcp.cjs"),
+  minify: true,
+  logLevel: "info",
+  legalComments: "none",
+  plugins: [
+    {
+      name: "only-what-is-used",
+      setup(build) {
+        build.onResolve({ filter: /^@loreai\/core$/ }, () => ({
+          path: join(coreSource, "index.ts"),
+          sideEffects: false,
+        }));
+        build.onResolve({ filter: /^\.{1,2}\// }, ({ importer, ...args }) => {
+          if (!importer.startsWith(coreSource)) return undefined;
+          const path = resolve(args.resolveDir, args.path);
+          const file = [`${path}.ts`, join(path, "index.ts")].find(existsSync);
+          return file ? { path: file, sideEffects: false } : undefined;
+        });
+      },
+    },
+  ],
+  define: { LORE_CLI_VERSION: JSON.stringify(cliVersion) },
 });
 
 // ---------------------------------------------------------------------------
@@ -439,7 +481,11 @@ const binScript = `#!/usr/bin/env node
     return _emit.apply(this, [name, ...args]);
   };
 }
-require("./index.cjs").runCli().catch((e) => {
+if (process.argv[2] === "mcp" && process.argv.length === 3) {
+  require("./mcp.cjs")
+    .serveMcp(async () => require("./index.cjs").startRecallEngine())
+    .finally(() => process.exit());
+} else require("./index.cjs").runCli().catch((e) => {
   if (e) console.error(e);
   process.exitCode = 1;
 });
@@ -545,5 +591,6 @@ console.log(`  dist/embedding-worker.js  — embedding worker ESM (Bun)`);
 console.log(`  dist/vector-worker.cjs    — vector-search worker CJS (Node.js)`);
 console.log(`  dist/vector-worker.js     — vector-search worker ESM (Bun)`);
 console.log(`  dist/ort-wasm-simd-threaded.{mjs,wasm} — ONNX WASM runtime`);
+console.log(`  dist/mcp.cjs              — MCP server (loads index.cjs)`);
 console.log(`  dist/bin.cjs              — CLI wrapper`);
 console.log(`  dist/index.d.cts          — type declarations`);
