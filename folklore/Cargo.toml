@@ -1,0 +1,25 @@
+[package]
+name = "folklore"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "FSL-1.1-Apache-2.0"
+description = "Your coding agents remember their old sessions"
+repository = "https://github.com/BYK/loreai"
+publish = false
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "0.40", features = ["bundled"] }
+ruzstd = "0.9"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Not part of any parent workspace.
+[workspace]
