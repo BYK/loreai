@@ -132,7 +132,11 @@ pub fn write_files() -> Result<()> {
         &json!({
             "name": "folklore", "version": env!("CARGO_PKG_VERSION"),
             "description": about, "author": author,
-            "mcpServers": {"lore": {"command": program, "args": ["mcp"]}},
+            // Codex then lists recall up front and not behind its tool search. In
+            // Claude Code, the tools themselves ask for that.
+            "mcpServers": {"lore": {
+                "command": program, "args": ["mcp"], "omit_tools_from": ["deferred"],
+            }},
         }),
     )
 }

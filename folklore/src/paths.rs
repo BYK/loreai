@@ -1,6 +1,6 @@
 //! Where things live on disk.
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
@@ -31,9 +31,17 @@ pub fn codex_dir() -> PathBuf {
     env_path("CODEX_HOME").unwrap_or_else(|| home().join(".codex"))
 }
 
+fn meh_dir() -> PathBuf {
+    env_path("MEH_HOME").unwrap_or_else(|| home().join(".meh"))
+}
+
 /// Meh gives every agent a folder of its own, laid out like the agent's usual one.
 pub fn meh_accounts() -> PathBuf {
-    env_path("MEH_HOME")
-        .unwrap_or_else(|| home().join(".meh"))
-        .join("accounts")
+    meh_dir().join("accounts")
+}
+
+/// Meh starts most threads in a new worktree. Its connectors are not told which
+/// session they serve, but they do start in that worktree.
+pub fn is_meh_worktree(dir: &Path) -> bool {
+    dir.starts_with(meh_dir().join("worktrees"))
 }

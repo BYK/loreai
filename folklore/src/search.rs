@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CANDIDATES: usize = 300;
 const PER_SESSION: usize = 3;
 const SNIPPET_CHARS: usize = 700;
-const NEIGHBOUR_CHARS: usize = 300;
+const OTHER_CHARS: usize = 300;
 const READ_CHARS: usize = 12_000;
 const MAX_TERMS: usize = 24;
 
@@ -34,6 +34,8 @@ pub struct Query<'a> {
     /// The harness's ID for the session that asks. Its passages are left out,
     /// because the agent can already see them, unless the scope is `Session`.
     pub session: Option<&'a str>,
+    /// Same, for a harness that does not say its ID but has a folder to itself.
+    pub folder: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -47,6 +49,15 @@ pub struct Hit {
     pub project: String,
     pub title: String,
     score: f64,
+    /// The question that led to this answer, or the answer to this question.
+    other: Option<Other>,
+}
+
+#[derive(Debug)]
+struct Other {
+    id: i64,
+    kind: String,
+    text: String,
 }
 
 /// Words worth searching for. A word like `auth.ts` stays whole, and the index
@@ -113,6 +124,10 @@ pub fn search(db: &Connection, project: &Project, query: &Query) -> Result<Vec<H
             args.push(Sql::Text(session));
         }
     }
+    if let Some(folder) = query.folder.filter(|_| query.scope != Scope::Session) {
+        filter.push_str(" AND s.cwd <> ?");
+        args.push(Sql::Text(folder.to_string()));
+    }
     let sql = format!(
         "SELECT p.id, p.session, p.kind, p.at, p.text, s.harness, s.project,
                 coalesce(s.title, ''), bm25(passages_fts)
@@ -137,6 +152,7 @@ pub fn search(db: &Connection, project: &Project, query: &Query) -> Result<Vec<H
                 project: r.get(6)?,
                 title: r.get(7)?,
                 score: -r.get::<_, f64>(8)?,
+                other: None,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -156,8 +172,30 @@ pub fn search(db: &Connection, project: &Project, query: &Query) -> Result<Vec<H
         *count += usize::from(keep);
         keep
     });
-    hits.truncate(query.limit);
-    Ok(hits)
+    // A question is shown with its answer. When both match, that is one result.
+    let mut shown = HashSet::new();
+    let mut out = Vec::new();
+    for mut hit in hits {
+        if out.len() == query.limit {
+            break;
+        }
+        if !shown.insert(hit.id) {
+            continue;
+        }
+        hit.other = other(db, &hit)?;
+        if hit.other.as_ref().is_some_and(|o| shown.contains(&o.id)) && is_talk(&hit.kind) {
+            continue;
+        }
+        if let Some(other) = &hit.other {
+            shown.insert(other.id);
+        }
+        out.push(hit);
+    }
+    Ok(out)
+}
+
+fn is_talk(kind: &str) -> bool {
+    matches!(kind, "user" | "assistant")
 }
 
 fn weight(hit: &Hit, terms: &[String], project: &Project, now: i64) -> f64 {
@@ -179,7 +217,7 @@ fn weight(hit: &Hit, terms: &[String], project: &Project, now: i64) -> f64 {
 }
 
 /// The part of a passage around its densest group of query words.
-fn snippet(text: &str, terms: &[String]) -> String {
+fn snippet(text: &str, terms: &[String], max: usize) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     let matches: Vec<bool> = words
         .iter()
@@ -191,7 +229,7 @@ fn snippet(text: &str, terms: &[String]) -> String {
     let len = |from: usize, to: usize| -> usize {
         words[from..to].iter().map(|w| w.chars().count() + 1).sum()
     };
-    if len(0, words.len()) <= SNIPPET_CHARS {
+    if len(0, words.len()) <= max {
         return words.join(" ");
     }
     let (mut from, mut size, mut count) = (0, 0, 0);
@@ -199,7 +237,7 @@ fn snippet(text: &str, terms: &[String]) -> String {
     for to in 0..words.len() {
         size += words[to].chars().count() + 1;
         count += usize::from(matches[to]);
-        while size > SNIPPET_CHARS && from < to {
+        while size > max && from < to {
             size -= words[from].chars().count() + 1;
             count -= usize::from(matches[from]);
             from += 1;
@@ -213,14 +251,14 @@ fn snippet(text: &str, terms: &[String]) -> String {
     // match to what comes after the last one.
     let lead = (from..to).take_while(|&i| !matches[i]).count() / 2;
     from += lead;
-    while to < words.len() && len(from, to + 1) <= SNIPPET_CHARS {
+    while to < words.len() && len(from, to + 1) <= max {
         to += 1;
     }
     let start = if from > 0 { "… " } else { "" };
     let end = if to < words.len() { " …" } else { "" };
     one_line(
         &format!("{start}{}{end}", words[from..to].join(" ")),
-        SNIPPET_CHARS * 2,
+        max * 2,
     )
 }
 
@@ -234,20 +272,25 @@ fn speaker(kind: &str, harness: &str) -> String {
     }
 }
 
-/// The question that led to an answer, or the answer to a question.
-fn neighbour(db: &Connection, hit: &Hit) -> Result<Option<(String, String)>> {
+fn other(db: &Connection, hit: &Hit) -> Result<Option<Other>> {
     let sql = if hit.kind == "user" {
-        "SELECT kind, text FROM passages WHERE session = ? AND id > ?
+        "SELECT id, kind, text FROM passages WHERE session = ? AND id > ?
          AND kind IN ('user', 'assistant') ORDER BY id LIMIT 1"
     } else {
-        "SELECT kind, text FROM passages WHERE session = ? AND id < ?
+        "SELECT id, kind, text FROM passages WHERE session = ? AND id < ?
          AND kind = 'user' ORDER BY id DESC LIMIT 1"
     };
-    let found: Option<(String, String)> = db
+    let found = db
         .prepare_cached(sql)?
-        .query_row(params![hit.session, hit.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![hit.session, hit.id], |r| {
+            Ok(Other {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                text: r.get(2)?,
+            })
+        })
         .optional()?;
-    Ok(found.filter(|(kind, _)| *kind != hit.kind))
+    Ok(found.filter(|other| other.kind != hit.kind))
 }
 
 pub fn render(db: &Connection, project: &Project, query: &Query, hits: &[Hit]) -> Result<String> {
@@ -299,14 +342,14 @@ pub fn render(db: &Connection, project: &Project, query: &Query, hits: &[Hit]) -
         let own = format!(
             "  {}: {}\n",
             speaker(&hit.kind, &hit.harness),
-            snippet(&hit.text, &terms)
+            snippet(&hit.text, &terms, SNIPPET_CHARS)
         );
-        match neighbour(db, hit)? {
-            Some((kind, text)) => {
+        match &hit.other {
+            Some(it) => {
                 let other = format!(
                     "  {}: {}\n",
-                    speaker(&kind, &hit.harness),
-                    one_line(&text, NEIGHBOUR_CHARS)
+                    speaker(&it.kind, &hit.harness),
+                    snippet(&it.text, &terms, OTHER_CHARS)
                 );
                 if hit.kind == "user" {
                     out.push_str(&own);
@@ -413,7 +456,7 @@ mod tests {
     fn snippet_shows_the_match_in_long_text() {
         let filler = "lorem ipsum dolor ".repeat(300);
         let text = format!("{filler} we chose postgres over mysql {filler}");
-        let got = snippet(&text, &["postgres".into()]);
+        let got = snippet(&text, &["postgres".into()], SNIPPET_CHARS);
         assert!(got.contains("chose postgres over mysql"), "{got}");
         assert!(got.starts_with('…') && got.ends_with('…'));
         assert!(got.chars().count() <= SNIPPET_CHARS + 4);

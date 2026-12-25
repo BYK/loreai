@@ -168,6 +168,11 @@ fn finds_an_answer_from_either_agent_and_keeps_projects_apart() {
     assert!(out.contains("pool must stay at 20"), "{out}");
     assert!(!out.contains("port 6000"), "another project's: {out}");
 
+    // Question and answer both match here, and are one result.
+    let out = home.run("widgets", &["recall", "database", "postgres"]);
+    assert_eq!(out.matches("row level security").count(), 1, "{out}");
+    assert!(out.contains("2 passages from 2 sessions"), "{out}");
+
     let out = home.run("widgets", &["recall", "port", "6000"]);
     assert!(out.contains("Other projects have matches"), "{out}");
     let out = home.run("widgets", &["recall", "--all", "postgres"]);
@@ -199,6 +204,31 @@ fn sessions_from_meh_are_found_too() {
         out.contains("Ship on") && out.contains("rollback plan"),
         "{out}"
     );
+}
+
+#[test]
+fn a_meh_thread_finds_direct_sessions_but_not_itself() {
+    let home = Home::new();
+    home.claude("widgets", "direct", &[("user", "zeta was decided here")]);
+    let tree = home.path(".meh/worktrees/widgets/t1");
+    let git = home.path("widgets/.git/worktrees/t1");
+    fs::create_dir_all(&tree).unwrap();
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("commondir"), "../..\n").unwrap();
+    fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+    append(
+        &home.path(".meh/accounts/claude/projects/-x/m1.jsonl"),
+        &claude_lines(&tree, "m1", &[("user", "zeta asked in Meh")]),
+    );
+    // Meh does not tell a connector which session it serves.
+    let out =
+        Mcp::start(home.command(".meh/worktrees/widgets/t1")).recall(json!({"query": "zeta"}));
+    assert!(
+        out.contains("decided here") && !out.contains("asked in Meh"),
+        "{out}"
+    );
+    let out = home.run("widgets", &["recall", "zeta"]);
+    assert!(out.contains("asked in Meh"), "{out}");
 }
 
 #[test]

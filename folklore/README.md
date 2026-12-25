@@ -39,6 +39,9 @@ Threads in [Meh](https://github.com/dcramer/meh) do not read your own plugins, s
 /home/you/.local/share/folklore/bin/folklore mcp
 ```
 
+Threads then find what you did in the agents directly, and the agents find what was done in threads. Claude Code sees
+recall at once there. Codex has to look for it with its tool search first, so mention "recall" if it does not.
+
 ## Not there yet
 
 - Search is by words, not meaning. Voyage and Jev come with accounts.

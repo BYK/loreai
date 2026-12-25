@@ -2,7 +2,7 @@
 use crate::project::{self, Project};
 use crate::search::{self, Query, Scope, plural};
 use crate::text::{date, one_line};
-use crate::{harness, index, store};
+use crate::{harness, index, paths, store};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ pub fn serve() -> Result<()> {
         db: store::open()?,
         project: project::resolve(&cwd),
         session: std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
+        folder: paths::is_meh_worktree(&cwd).then(|| cwd.to_string_lossy().into_owned()),
     };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -57,6 +58,8 @@ struct Server {
     db: Connection,
     project: Project,
     session: Option<String>,
+    /// Set when only one conversation runs in this folder, see `Query::folder`.
+    folder: Option<String>,
 }
 
 impl Server {
@@ -144,6 +147,7 @@ impl Server {
                         .unwrap_or(DEFAULT_LIMIT)
                         .clamp(1, MAX_LIMIT) as usize,
                     session: session.as_deref(),
+                    folder: self.folder.as_deref(),
                 };
                 let deadline = Instant::now() + PATIENCE;
                 let files = harness::session_files();

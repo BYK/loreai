@@ -130,6 +130,7 @@ fn recall(query: &str, scope: Scope) -> Result<()> {
         scope,
         limit: 8,
         session: None,
+        folder: None,
     };
     let hits = search::search(&db, &project, &query)?;
     println!("{}", search::render(&db, &project, &query, &hits)?);
