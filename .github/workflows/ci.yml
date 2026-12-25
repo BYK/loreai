@@ -1599,7 +1599,9 @@ jobs:
               exit 1
             fi
             result="${{ needs.binary-smoke-native.result }}"
-            if { [ "$result" == "failure" ] || [ "$result" == "cancelled" ]; } && ! only_macos_machine_missing 'Binary smoke ('; then
+            # A job that never got a machine makes this result "abandoned", which
+            # also hides a failure on another platform.
+            if [ "$result" != "success" ] && ! only_macos_machine_missing 'Binary smoke ('; then
               echo "::error::binary-smoke-native did not succeed (result: $result)"
               exit 1
             fi

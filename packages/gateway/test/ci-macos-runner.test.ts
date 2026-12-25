@@ -157,6 +157,8 @@ describe("macos-runner-missing.sh", () => {
   });
 });
 
+// The jobs API calls a job that never got a machine "cancelled", but the
+// `needs` context calls it "abandoned".
 describe("CI Status", () => {
   const workflow = readFileSync(
     new URL(".github/workflows/ci.yml", repoRootUrl),
@@ -194,8 +196,8 @@ describe("CI Status", () => {
   it("passes with a warning when only macOS machines were missing", () => {
     const result = status(
       {
-        "install-script-portability": "cancelled",
-        "binary-smoke-native": "cancelled",
+        "install-script-portability": "abandoned",
+        "binary-smoke-native": "abandoned",
       },
       [linux, macos, noMachine(3, smoke)],
     );
@@ -213,12 +215,31 @@ describe("CI Status", () => {
     expect(status({ [job]: "failure" }, [linux, failed]).status).toBe(1);
   });
 
+  it.each([
+    [
+      "install-script-portability",
+      macosName,
+      "install-script-portability (ubuntu-24.04)",
+    ],
+    ["binary-smoke-native", smoke, "Binary smoke (linux-arm64)"],
+  ])(
+    "fails when another platform of %s failed while macOS was missing",
+    (job, macosJob, otherJob) => {
+      const failed = { ...passed(1, otherJob), conclusion: "failure" };
+      const result = status({ [job]: "abandoned" }, [
+        failed,
+        noMachine(2, macosJob),
+      ]);
+      expect(result.status).toBe(1);
+    },
+  );
+
   it.each(["coverage", "test", "unit-test", "install-script-bash-compat"])(
     "fails when %s failed while a macOS machine was missing",
     (job) => {
       const results = {
         [job]: "failure",
-        "install-script-portability": "cancelled",
+        "install-script-portability": "abandoned",
       };
       expect(status(results, [linux, macos]).status).toBe(1);
     },
