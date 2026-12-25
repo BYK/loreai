@@ -1,5 +1,7 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect, vi } from "vitest";
 import { fileURLToPath } from "node:url";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import "../../src/import/providers/codex";
@@ -23,6 +25,40 @@ describe("Codex provider", () => {
         "/nonexistent/path/that/does/not/exist",
       ]);
       expect(sessions).toEqual([]);
+    });
+
+    // Written by Codex 0.180.0, which does not nest the fields under `meta`.
+    test("finds sessions in CODEX_HOME whose metadata is not nested", () => {
+      const home = mkdtempSync(join(tmpdir(), "lore-codex-home-"));
+      const dir = join(home, "sessions", "2026", "12", "24");
+      const file = join(dir, "rollout-2026-12-24T10-00-00-abc.jsonl");
+      const timestamp = "2026-12-24T10:00:00.000Z";
+      const message = (role: string, text: string) => ({
+        timestamp,
+        type: "response_item",
+        payload: { type: "message", role, content: [{ type: "text", text }] },
+      });
+      const lines = [
+        {
+          timestamp,
+          type: "session_meta",
+          payload: { id: "abc", timestamp, cwd: "/work/widgets" },
+        },
+        message("user", "one"),
+        message("assistant", "two"),
+        message("user", "three"),
+      ];
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n"));
+      vi.stubEnv("CODEX_HOME", home);
+      try {
+        expect(provider.detect(["/work/widgets"])).toMatchObject([
+          { id: file, messageCount: 3, startedAt: Date.parse(timestamp) },
+        ]);
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(home, { recursive: true, force: true });
+      }
     });
   });
 

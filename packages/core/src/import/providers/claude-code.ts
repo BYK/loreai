@@ -59,7 +59,10 @@ type ContentBlock =
 // Resolved lazily (not at module load) so `homedir()` is read per call — lets
 // tests redirect it via $HOME and keeps production behavior identical.
 function claudeDir(): string {
-  return join(homedir(), ".claude", "projects");
+  return join(
+    process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"),
+    "projects",
+  );
 }
 const MAX_TOOL_OUTPUT_CHARS = 500;
 const DEFAULT_MAX_TOKENS = 12288;

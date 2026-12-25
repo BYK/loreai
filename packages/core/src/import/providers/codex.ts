@@ -25,7 +25,7 @@ import { estimateTokens } from "../../tokenize";
 // Resolved lazily (not at module load) so `homedir()` is read per call — lets
 // tests redirect it via $HOME and keeps production behavior identical.
 function codexDir(): string {
-  return join(homedir(), ".codex");
+  return process.env.CODEX_HOME || join(homedir(), ".codex");
 }
 function sessionsDir(): string {
   return join(codexDir(), "sessions");
@@ -40,19 +40,13 @@ const DEFAULT_MAX_TOKENS = 12288;
 // JSONL types (only the fields we read)
 // ---------------------------------------------------------------------------
 
+type SessionFacts = { id?: string; timestamp?: string; cwd?: string };
+type SessionMeta = SessionFacts & { meta?: SessionFacts };
+
 type CodexLine =
   | {
       type: "session_meta";
-      payload: {
-        meta: {
-          id: string;
-          timestamp: string;
-          cwd: string;
-          source?: string;
-          model_provider?: string;
-          cli_version?: string;
-        };
-      };
+      payload: SessionMeta;
     }
   | {
       type: "response_item";
@@ -188,6 +182,11 @@ function parseJSONL(filePath: string): CodexLine[] {
   return lines;
 }
 
+/** Codex puts these fields in the payload itself; older files nest them. */
+function sessionFacts(payload: SessionMeta): SessionFacts {
+  return payload.meta ?? payload;
+}
+
 /** Get session metadata from the first line of a JSONL file. */
 function getSessionMeta(filePath: string): {
   id: string;
@@ -216,9 +215,8 @@ function getSessionMeta(filePath: string): {
 
   if (meta.type !== "session_meta") return null;
 
-  const payload = meta.payload as {
-    meta: { id: string; cwd: string; timestamp: string };
-  };
+  const facts = sessionFacts(meta.payload as SessionMeta);
+  if (!facts.id || !facts.cwd || !facts.timestamp) return null;
 
   // Count message-like lines
   let messageCount = 0;
@@ -234,9 +232,9 @@ function getSessionMeta(filePath: string): {
   }
 
   return {
-    id: payload.meta.id,
-    cwd: payload.meta.cwd,
-    timestamp: payload.meta.timestamp,
+    id: facts.id,
+    cwd: facts.cwd,
+    timestamp: facts.timestamp,
     messageCount,
     fileSize: raw.length,
   };
@@ -309,7 +307,7 @@ const codexProvider: AgentHistoryProvider = {
       const firstLine = lines[0];
       if (firstLine?.type === "session_meta") {
         const meta = firstLine as Extract<CodexLine, { type: "session_meta" }>;
-        const ts = new Date(meta.payload.meta.timestamp).getTime();
+        const ts = Date.parse(sessionFacts(meta.payload).timestamp ?? "");
         if (!Number.isNaN(ts)) sessionTimestamp = ts;
       }
 
