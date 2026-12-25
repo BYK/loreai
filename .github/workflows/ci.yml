@@ -51,6 +51,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/publish.yml'
               - '.github/workflows/release.yml'
+              - '.github/scripts/**'
               - 'codecov.yml'
             # Docs-only changes still need check-docs to run (so the
             # generator reflects config-schema updates), but skip the
@@ -280,6 +281,7 @@ jobs:
       pull-requests: write
       statuses: write
       actions: read
+      checks: read
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
@@ -307,13 +309,30 @@ jobs:
       # Native-only branches are absent from the Linux shard reports. LCOV
       # uses repository-relative source paths, so union its line/branch hits
       # with macOS before the coverage action analyzes the PR patch.
+      #
+      # When GitHub had no macOS machine there is nothing to merge, and the
+      # Linux report is used alone. The patch target still applies, so a PR
+      # that changes macOS-only code can fail here until macOS has run.
+      - name: Check for a missing macOS machine
+        id: macos
+        if: needs.install-script-portability.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if .github/scripts/macos-runner-missing.sh 'install-script-portability ('; then
+            echo "::warning::GitHub had no macOS machine, so this report covers Linux only."
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download native macOS coverage
+        if: steps.macos.outputs.missing != 'true'
         uses: actions/download-artifact@v7
         with:
           name: coverage-macos
           path: coverage-macos
 
       - name: Merge Linux and macOS coverage
+        if: steps.macos.outputs.missing != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes lcov
@@ -328,7 +347,7 @@ jobs:
         uses: getsentry/coverage-action@0.4.2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          files: ./coverage/combined.info
+          files: ${{ steps.macos.outputs.missing == 'true' && './coverage/lcov.info' || './coverage/combined.info' }}
           coverage-format: lcov
           enable-tests: "false"
           target-patch: "80"
@@ -1536,16 +1555,34 @@ jobs:
     if: always()
     needs: [changes, test, unit-test, coverage, binary-smoke-native, check-docs, check-links, check-preview-links, check-social, check-patches, actionlint, install-script-bash-compat, install-script-portability, sync-integration, hermes-test, hermes-real-abc]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
+      - uses: actions/checkout@v6
       - name: Check CI result
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # GitHub sometimes has no macOS machine and cancels the job after 15
+          # minutes. That must not block a merge, but a macOS job that ran and
+          # failed still must.
+          only_macos_machine_missing() {
+            .github/scripts/macos-runner-missing.sh "$1" || return 1
+            echo "::warning::Not tested on macOS: GitHub had no machine for '$1...)'. Re-run the job to test it."
+          }
           if [ "${{ needs.actionlint.result }}" != "success" ]; then
             echo "::error::actionlint job did not succeed (result: ${{ needs.actionlint.result }})"
             exit 1
           fi
-          if [ "${{ needs.install-script-bash-compat.result }}" != "success" ] ||
-             [ "${{ needs.install-script-portability.result }}" != "success" ]; then
-            echo "::error::installer portability checks did not succeed"
+          if [ "${{ needs.install-script-bash-compat.result }}" != "success" ]; then
+            echo "::error::install-script-bash-compat did not succeed (result: ${{ needs.install-script-bash-compat.result }})"
+            exit 1
+          fi
+          portabilityResult="${{ needs.install-script-portability.result }}"
+          if [ "$portabilityResult" != "success" ] && ! only_macos_machine_missing 'install-script-portability ('; then
+            echo "::error::install-script-portability did not succeed (result: $portabilityResult)"
             exit 1
           fi
           if [ "${{ needs.changes.outputs.code }}" == "true" ]; then
@@ -1562,7 +1599,7 @@ jobs:
               exit 1
             fi
             result="${{ needs.binary-smoke-native.result }}"
-            if [ "$result" == "failure" ] || [ "$result" == "cancelled" ]; then
+            if { [ "$result" == "failure" ] || [ "$result" == "cancelled" ]; } && ! only_macos_machine_missing 'Binary smoke ('; then
               echo "::error::binary-smoke-native did not succeed (result: $result)"
               exit 1
             fi
