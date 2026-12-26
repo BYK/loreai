@@ -1,0 +1,95 @@
+name: CCH Seed Auto-merge
+
+# Merges the PRs opened by cch-seed-check.yml once their CI run is green.
+#
+# GitHub's native auto-merge does not fit here:
+#   - enabled with GITHUB_TOKEN, the merge would not trigger CI on main, so no
+#     nightly would be published;
+#   - enabled with the release app, it could merge before CI finishes, because
+#     the app is exempt from the branch ruleset.
+# So this workflow checks CI itself and then merges as the release app.
+#
+# To hold a seed PR back, convert it to a draft.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: ['cch-seed/**']
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  merge:
+    # Fork branches can use the same name; only branches in this repo count.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Holds the release app's key.
+    environment: production
+    env:
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # Checks out main, not the PR.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check that the PR is ready to merge
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          # Use the required check, not the run's conclusion: the run also
+          # fails on jobs that the ruleset does not require.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name == "CI Status") | .conclusion] | first // "missing"')
+          if [ "$status" != "success" ]; then
+            echo "::notice::CI Status is '$status'; not merging."
+            exit 0
+          fi
+
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$HEAD_BRANCH" \
+            --jq 'map(select(.head.sha == env.HEAD_SHA and (.draft | not))) | first | .number // empty')
+          if [ -z "$pr" ]; then
+            echo "::notice::No open, non-draft PR for $HEAD_BRANCH at $HEAD_SHA; not merging."
+            exit 0
+          fi
+
+          routine=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/files?per_page=100" \
+            | jq -f .github/scripts/routine-cch-seed-diff.jq)
+          if [ "$routine" != "true" ]; then
+            echo "::warning::PR #$pr does more than map versions to an existing seed; it needs a manual merge."
+            exit 0
+          fi
+
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        if: steps.check.outputs.pr != ''
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Merge
+        if: steps.check.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ steps.check.outputs.pr }}
+        # `sha` makes GitHub refuse the merge if the branch moved after CI ran.
+        run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" \
+            -f merge_method=squash -f sha="$HEAD_SHA"

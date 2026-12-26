@@ -12,8 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   check-version:
@@ -90,8 +89,15 @@ jobs:
     needs: check-version
     if: needs.check-version.outputs.needs-extraction == 'true'
     runs-on: ubuntu-24.04
+    outputs:
+      extracted-count: ${{ steps.extract.outputs.extracted-count }}
+      extracted-versions: ${{ steps.extract.outputs.extracted-versions }}
     steps:
+      # This job runs a freshly downloaded Claude Code binary, so it gets no
+      # write access. The open-pr job does the pushing on a separate runner.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v6
@@ -174,10 +180,49 @@ jobs:
             packages/gateway/test/cch.test.ts \
             packages/gateway/test/cch-seed-workflow.test.ts
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cch-seeds
+          path: packages/gateway/src/cch.ts
+          if-no-files-found: error
+          retention-days: 1
+
+  open-pr:
+    needs: [check-version, extract-seed]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds the release app's key.
+    environment: production
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # GitHub holds back CI on PRs opened with GITHUB_TOKEN until someone
+      # approves the run. PRs opened by the app start CI right away, and
+      # cch-seed-automerge.yml merges them when it passes. If the app token is
+      # unavailable, fall back to a PR that needs that approval.
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        continue-on-error: true
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v6
+        with:
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: cch-seeds
+          path: packages/gateway/src
+
       - name: Check for existing PR
         id: check-pr
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           LATEST_VERSION: ${{ needs.check-version.outputs.latest-version }}
         run: |
           BRANCH="cch-seed/${LATEST_VERSION}"
@@ -192,10 +237,10 @@ jobs:
       - name: Create PR
         if: steps.check-pr.outputs.exists != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           LATEST_VERSION: ${{ needs.check-version.outputs.latest-version }}
-          EXTRACTED_COUNT: ${{ steps.extract.outputs.extracted-count }}
-          EXTRACTED_VERSIONS: ${{ steps.extract.outputs.extracted-versions }}
+          EXTRACTED_COUNT: ${{ needs.extract-seed.outputs.extracted-count }}
+          EXTRACTED_VERSIONS: ${{ needs.extract-seed.outputs.extracted-versions }}
         run: |
           BRANCH="cch-seed/${LATEST_VERSION}"
 
@@ -224,9 +269,30 @@ jobs:
             --title "feat(cch): add seeds for Claude Code up to ${LATEST_VERSION}" \
             --body-file /tmp/pr-body.md
 
+      # A scheduled run extracts every version missing from main, so its PR
+      # contains all older open seed PRs. They edit the same lines: left open,
+      # whichever merges first would leave the other in conflict.
+      - name: Close superseded seed PRs
+        if: steps.check-pr.outputs.exists != 'true' && inputs.force-version == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_VERSION: ${{ needs.check-version.outputs.latest-version }}
+        run: |
+          export BRANCH="cch-seed/${LATEST_VERSION}"
+          gh pr list --state open --base main --limit 100 \
+            --json number,headRefName,isCrossRepository \
+            --jq '.[] | select((.isCrossRepository | not)
+                    and (.headRefName | startswith("cch-seed/"))
+                    and .headRefName != env.BRANCH) | .number' |
+          while read -r old; do
+            gh pr close "$old" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "Superseded by the seed PR for ${LATEST_VERSION}." ||
+              echo "::warning::Could not close superseded PR #${old}"
+          done
+
   notify-failure:
-    needs: [check-version, extract-seed]
-    if: always() && (needs.check-version.result == 'failure' || needs.extract-seed.result == 'failure')
+    needs: [check-version, extract-seed, open-pr]
+    if: always() && contains(needs.*.result, 'failure')
     runs-on: ubuntu-24.04
     permissions:
       issues: write
@@ -242,6 +308,7 @@ jobs:
           LATEST_VERSION: ${{ needs.check-version.outputs.latest-version }}
           CHECK_RESULT: ${{ needs.check-version.result }}
           EXTRACT_RESULT: ${{ needs.extract-seed.result }}
+          OPEN_PR_RESULT: ${{ needs.open-pr.result }}
         run: |
           LABEL="cch-seed-check-failure"
           VER="${LATEST_VERSION:-unknown}"
@@ -264,7 +331,7 @@ jobs:
             --description "Automated CCH seed extraction failures" 2>/dev/null || true
 
           TITLE="CCH Seed Check failed${LATEST_VERSION:+ (v${LATEST_VERSION})}"
-          BODY=$(printf '%s\n\nThe scheduled **CCH Seed Check** workflow failed.\n\n- check-version: %s\n- extract-seed: %s\n- Run: %s\n\n_Auto-filed; deduped per latest version._' \
-            "$MARKER" "$CHECK_RESULT" "$EXTRACT_RESULT" "$RUN_URL")
+          BODY=$(printf '%s\n\nThe scheduled **CCH Seed Check** workflow failed.\n\n- check-version: %s\n- extract-seed: %s\n- open-pr: %s\n- Run: %s\n\n_Auto-filed; deduped per latest version._' \
+            "$MARKER" "$CHECK_RESULT" "$EXTRACT_RESULT" "$OPEN_PR_RESULT" "$RUN_URL")
 
           gh issue create --repo "$GH_REPO" --title "$TITLE" --label "$LABEL" --body "$BODY"

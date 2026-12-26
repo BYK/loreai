@@ -276,7 +276,11 @@ export function stripBidiControls(text: string): string {
 }
 
 function sanitizeToFragment(dirty: string): DocumentFragment {
-  return purify().sanitize(dirty, PURIFY_CONFIG);
+  // `null` means DOMPurify could not parse the input (malformed XHTML, which
+  // this config never asks for). Fail closed: render nothing.
+  return (
+    purify().sanitize(dirty, PURIFY_CONFIG) ?? document.createDocumentFragment()
+  );
 }
 
 /**
