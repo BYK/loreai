@@ -232,3 +232,20 @@ describe("keystore — ephemeral invite wrap (E-5-c-2 offline)", () => {
     ).rejects.toThrow(/not found/);
   });
 });
+
+describe("the personal key is never shared", () => {
+  it("refuses to wrap it to another member or to an invite", async () => {
+    keystore.setPassphrase("pw", { params: { t: 1, m: 256, p: 1 } });
+    await keystore.getScopeKey(A); // personal: scope == member
+    const other = generateIdentityKeypair();
+    await expect(
+      keystore.wrapScopeKeyForMember(A, A, B, other.publicKey),
+    ).rejects.toThrow(/never shared/);
+    await expect(keystore.mintEphemeralInviteWrap(A, A, other)).rejects.toThrow(
+      /never shared/,
+    );
+    expect(
+      db().query("SELECT member_user_id AS m FROM scope_keys").all(),
+    ).toEqual([{ m: A }]);
+  });
+});

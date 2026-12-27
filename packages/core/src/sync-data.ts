@@ -31,7 +31,8 @@ import {
   withSyncApplying,
   withTransaction,
 } from "./db";
-import { putWrappedScopeKey } from "./crypto/keystore";
+import { putWrappedScopeKey, holdsOwnScopeKey } from "./crypto/keystore";
+import { isAuthenticatedWrap } from "./crypto/keys";
 import { deleteEmbeddings } from "./db/vec-store";
 import * as embedding from "./embedding";
 import {
@@ -2160,6 +2161,9 @@ export function applyRemoteMeta(row: Record<string, unknown>): void {
  * keystore (which invalidates its in-memory DEK cache for the scope). Runs under
  * apply-suppression so the pulled row is not re-enqueued for push. Takes the FULL
  * remote row (not stripped) because it needs `scope_id`.
+ *
+ * Never replaces a personal key this account made with one that has no proof of origin.
+ * The sync engine also checks the proof itself, which is async (acceptsRemoteScopeKey).
  */
 export function applyRemoteScopeKey(remote: Record<string, unknown>): void {
   assertLocalSyncContext("applyRemoteScopeKey");
@@ -2171,6 +2175,11 @@ export function applyRemoteScopeKey(remote: Record<string, unknown>): void {
       : new Uint8Array(remote.wrapped_dek as Uint8Array);
   const keyEpoch = Number(remote.key_epoch ?? 0);
   const updatedAt = Date.parse(asString(remote.updated_at)) || Date.now();
+  if (
+    !isAuthenticatedWrap(wrapped) &&
+    holdsOwnScopeKey(scopeId, memberUserId, keyEpoch)
+  )
+    return;
   withApplying(() =>
     putWrappedScopeKey(scopeId, memberUserId, wrapped, keyEpoch, updatedAt),
   );

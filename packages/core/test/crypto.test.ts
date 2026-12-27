@@ -308,3 +308,86 @@ describe("crypto — end-to-end personal-scope flow", () => {
     expect(dec(lc.open(dek2, blob, aad))).toBe("the raw conversation");
   });
 });
+
+describe("authenticated DEK wraps", () => {
+  const ctx = { scopeId: "scope", memberUserId: "member", keyEpoch: 3 };
+
+  it("round-trips for the sender, member, scope and epoch it was made for", async () => {
+    const sender = lc.generateIdentityKeypair();
+    const reader = lc.generateIdentityKeypair();
+    const dek = lc.generateDek();
+    const wrapped = await lc.wrapDekAuthenticated(
+      sender,
+      reader.publicKey,
+      dek,
+      ctx,
+    );
+    expect(lc.isAuthenticatedWrap(wrapped)).toBe(true);
+    expect(
+      await lc.unwrapDekAuthenticated(
+        reader.secretKey,
+        sender.publicKey,
+        wrapped,
+        ctx,
+      ),
+    ).toEqual(dek);
+  });
+
+  it("rejects a wrap by anyone else, even one who knows both public keys", async () => {
+    const me = lc.generateIdentityKeypair();
+    const other = lc.generateIdentityKeypair();
+    const forgeries = [
+      // the other's own key pair
+      await lc.wrapDekAuthenticated(other, me.publicKey, lc.generateDek(), ctx),
+      // claiming to be me, without my secret key
+      await lc.wrapDekAuthenticated(
+        { secretKey: other.secretKey, publicKey: me.publicKey },
+        me.publicKey,
+        lc.generateDek(),
+        ctx,
+      ),
+    ];
+    // a plain wrap relabelled as authenticated
+    const relabelled = await lc.wrapDekForMember(
+      me.publicKey,
+      lc.generateDek(),
+    );
+    relabelled[0] = 2;
+    for (const forged of [...forgeries, relabelled]) {
+      await expect(
+        lc.unwrapDekAuthenticated(me.secretKey, me.publicKey, forged, ctx),
+      ).rejects.toThrow();
+    }
+  });
+
+  it("cannot be reused for another scope, member or epoch, or as a plain wrap", async () => {
+    const me = lc.generateIdentityKeypair();
+    const wrapped = await lc.wrapDekAuthenticated(
+      me,
+      me.publicKey,
+      lc.generateDek(),
+      ctx,
+    );
+    for (const wrong of [
+      { ...ctx, scopeId: "other" },
+      { ...ctx, memberUserId: "other" },
+      { ...ctx, keyEpoch: 4 },
+    ]) {
+      await expect(
+        lc.unwrapDekAuthenticated(me.secretKey, me.publicKey, wrapped, wrong),
+      ).rejects.toThrow();
+    }
+    await expect(lc.unwrapDek(me.secretKey, wrapped)).rejects.toThrow(
+      /unsupported wrap scheme 2/,
+    );
+  });
+
+  it("does not accept a plain wrap", async () => {
+    const me = lc.generateIdentityKeypair();
+    const plain = await lc.wrapDekForMember(me.publicKey, lc.generateDek());
+    expect(lc.isAuthenticatedWrap(plain)).toBe(false);
+    await expect(
+      lc.unwrapDekAuthenticated(me.secretKey, me.publicKey, plain, ctx),
+    ).rejects.toThrow(/does not prove/);
+  });
+});

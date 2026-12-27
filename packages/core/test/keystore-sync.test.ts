@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, setTeamConfig } from "../src/db";
-import { keystore, syncData } from "../src/index";
+import { crypto, keystore, syncData } from "../src/index";
 
 // Light Argon2id params — escrow correctness is independent of the work factor.
 const FAST = { t: 1, m: 256, p: 1 };
@@ -172,6 +172,28 @@ describe("C-3 applyRemoteScopeKey", () => {
     expect(
       syncData.readOutbox(0).filter((e) => e.table_name === "scope_keys"),
     ).toHaveLength(0);
+  });
+});
+
+describe("applyRemoteScopeKey — keys without proof of origin", () => {
+  it("cannot replace or outrank a personal key that this account made", async () => {
+    const dek = await keystore.getScopeKey(SCOPE, SCOPE);
+    const { publicKey } = keystore.getAccountIdentity();
+    for (const epoch of [0, 1]) {
+      const planted = await crypto.wrapDekForMember(
+        publicKey,
+        crypto.generateDek(),
+      );
+      syncData.applyRemoteScopeKey({
+        scope_id: SCOPE,
+        member_user_id: SCOPE,
+        wrapped_dek: Buffer.from(planted).toString("base64"),
+        key_epoch: epoch,
+        updated_at: new Date().toISOString(),
+      });
+      keystore.lock();
+      expect(eq(await keystore.getScopeKey(SCOPE, SCOPE), dek)).toBe(true);
+    }
   });
 });
 

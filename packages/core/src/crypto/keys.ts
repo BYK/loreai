@@ -24,7 +24,7 @@ import {
   DhkemX25519HkdfSha256,
   HkdfSha256,
 } from "@hpke/core";
-import { open as envOpen, seal as envSeal } from "./envelope";
+import { buildAad, open as envOpen, seal as envSeal } from "./envelope";
 
 export interface Keypair {
   /** X25519 secret (private) key, 32 bytes. */
@@ -35,6 +35,8 @@ export interface Keypair {
 
 /** HPKE wrap-scheme identifiers (self-describing wrapped-DEK header). */
 const WRAP_HPKE_X25519 = 1 as const;
+/** HPKE Auth mode (RFC 9180 §5.1.3): the wrap also proves which identity key made it. */
+const WRAP_HPKE_X25519_AUTH = 2 as const;
 /** DHKEM-X25519 encapsulated-key length (the ephemeral public key). */
 const HPKE_ENC_LEN = 32;
 /**
@@ -157,6 +159,93 @@ export async function unwrapDek(
     info: hpkeInfo(),
   });
   return new Uint8Array(await recipient.open(ct));
+}
+
+/** What an authenticated wrap is for. Bound into it, so it cannot be reused elsewhere. */
+export interface WrapContext {
+  scopeId: string;
+  memberUserId: string;
+  keyEpoch: number;
+}
+
+function authWrapInfo(ctx: WrapContext): ArrayBuffer {
+  const epoch = new Uint8Array(4);
+  new DataView(epoch.buffer).setUint32(0, ctx.keyEpoch);
+  return ab(buildAad("lore-dek-wrap-v2", ctx.scopeId, ctx.memberUserId, epoch));
+}
+
+/** True if a wrapped DEK claims to prove who made it. Only opening it checks the claim. */
+export function isAuthenticatedWrap(wrapped: Uint8Array): boolean {
+  return wrapped[0] === WRAP_HPKE_X25519_AUTH;
+}
+
+/**
+ * Wrap `dek` like {@link wrapDekForMember}, but with HPKE Auth mode. A plain wrap needs
+ * only the recipient's PUBLIC key, which the sync server knows, so anyone can make one.
+ * This wrap can only be made with `sender`'s secret key.
+ */
+export async function wrapDekAuthenticated(
+  sender: Keypair,
+  recipientPublicKey: Uint8Array,
+  dek: Uint8Array,
+  ctx: WrapContext,
+): Promise<Uint8Array> {
+  if (dek.length !== DEK_LEN) throw new Error("DEK must be 32 bytes");
+  const suite = hpkeSuite();
+  const context = await suite.createSenderContext({
+    recipientPublicKey: await suite.kem.importKey(
+      "raw",
+      ab(recipientPublicKey),
+      true,
+    ),
+    senderKey: {
+      privateKey: await suite.kem.importKey("raw", ab(sender.secretKey), false),
+      publicKey: await suite.kem.importKey("raw", ab(sender.publicKey), true),
+    },
+    info: authWrapInfo(ctx),
+  });
+  const ct = new Uint8Array(await context.seal(ab(dek)));
+  const enc = new Uint8Array(context.enc);
+  const out = new Uint8Array(1 + enc.length + ct.length);
+  out[0] = WRAP_HPKE_X25519_AUTH;
+  out.set(enc, 1);
+  out.set(ct, 1 + enc.length);
+  return out;
+}
+
+/**
+ * Open a wrap made by {@link wrapDekAuthenticated}. Throws unless the holder of
+ * `senderPublicKey`'s secret key made it, for exactly this scope, member and epoch.
+ */
+export async function unwrapDekAuthenticated(
+  recipientSecretKey: Uint8Array,
+  senderPublicKey: Uint8Array,
+  wrapped: Uint8Array,
+  ctx: WrapContext,
+): Promise<Uint8Array> {
+  if (wrapped.length < 1 + HPKE_ENC_LEN)
+    throw new Error("wrapped DEK: too short");
+  if (!isAuthenticatedWrap(wrapped)) {
+    throw new Error("wrapped DEK: does not prove who made it");
+  }
+  const suite = hpkeSuite();
+  const context = await suite.createRecipientContext({
+    recipientKey: await suite.kem.importKey(
+      "raw",
+      ab(recipientSecretKey),
+      false,
+    ),
+    senderPublicKey: await suite.kem.importKey(
+      "raw",
+      ab(senderPublicKey),
+      true,
+    ),
+    enc: ab(wrapped.subarray(1, 1 + HPKE_ENC_LEN)),
+    info: authWrapInfo(ctx),
+  });
+  return new Uint8Array(
+    await context.open(ab(wrapped.subarray(1 + HPKE_ENC_LEN))),
+  );
 }
 
 /** A fresh random Argon2id salt. */

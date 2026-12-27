@@ -2913,6 +2913,320 @@ describe("encryption key store — C-3 (#825)", () => {
   });
 });
 
+describe("personal encryption key — the server cannot supply or obtain it", () => {
+  const ME = REMOTE_SCOPE; // == mockUserId
+  const PP = { params: { t: 1, m: 256, p: 1 } };
+  const same = (a: Uint8Array, b: Uint8Array) => Buffer.from(a).equals(b);
+
+  /** What anyone who knows our public key can do: wrap a key of their own to us. */
+  async function wrapOf(dek: Uint8Array): Promise<string> {
+    const { publicKey } = keystore.getAccountIdentity();
+    return Buffer.from(await crypto.wrapDekForMember(publicKey, dek)).toString(
+      "base64",
+    );
+  }
+  async function plant(dek: Uint8Array, epoch: number): Promise<void> {
+    const rows = tableRows("scope_keys").filter((r) => r.key_epoch !== epoch);
+    rows.push({
+      scope_id: ME,
+      author_id: ME,
+      member_user_id: ME,
+      wrapped_dek: await wrapOf(dek),
+      key_epoch: epoch,
+      content_hash: null,
+      is_deleted: false,
+      updated_at: nextTs(),
+    });
+    remote.set("scope_keys", rows);
+  }
+  /** An account from before wraps proved their origin: a plain wrap at epoch 0. */
+  async function legacyAccount(): Promise<Uint8Array> {
+    keystore.setPassphrase("pw", PP);
+    const dek = crypto.generateDek();
+    await plant(dek, 0);
+    await pullOnce(makeClient() as never);
+    return dek;
+  }
+  function uploaded(id: string) {
+    const row = tableRows("knowledge").find((r) => r.id === id) as RemoteRow;
+    const bytes = Buffer.from(String(row.content), "base64");
+    return {
+      bytes,
+      epoch: crypto.parseHeader(bytes).keyEpoch,
+      aad: crypto.buildAad(ME, "knowledge", "content", id),
+    };
+  }
+  /** Drop local key material and content, as on a new device of the same account. */
+  function freshDevice(): void {
+    db().exec(
+      "DELETE FROM account_identity; DELETE FROM account_escrow; DELETE FROM scope_keys; DELETE FROM knowledge; DELETE FROM knowledge_meta; DELETE FROM knowledge_meta_crdt; DELETE FROM sync_state; DELETE FROM sync_outbox",
+    );
+    keystore.lock();
+    for (const meta of syncData.SYNCED_TABLES.basic) {
+      setKV(`sync.push.${meta.table}`, "0");
+      setKV(`sync.pull.${meta.table}`, "0|");
+    }
+  }
+
+  beforeEach(() => {
+    db().exec("DELETE FROM scope_members; DELETE FROM scopes");
+    syncData.enableSync("basic");
+  });
+
+  test.each([0, 1, 7])(
+    "a key planted at epoch %i is never used for uploads",
+    async (epoch) => {
+      keystore.setPassphrase("pw", PP);
+      insertKnowledge("k1", "before");
+      await pushOnce(makeClient() as never);
+      const planted = crypto.generateDek();
+      await plant(planted, epoch);
+      await pullOnce(makeClient() as never);
+      insertKnowledge("k2", "after");
+      await pushOnce(makeClient() as never);
+
+      const { bytes, aad } = uploaded("k2");
+      expect(() => crypto.open(planted, bytes, aad)).toThrow();
+      const own = await keystore.getScopeKey(ME);
+      expect(same(own, planted)).toBe(false);
+      expect(new TextDecoder().decode(crypto.open(own, bytes, aad))).toBe(
+        "after",
+      );
+    },
+  );
+
+  test("an existing account moves to a key of its own, once, and keeps reading old data", async () => {
+    const old = await legacyAccount();
+    insertKnowledge("k1", "new content");
+    await pushOnce(makeClient() as never);
+    const { bytes, aad, epoch } = uploaded("k1");
+    expect(epoch).toBe(1);
+    expect(() => crypto.open(old, bytes, aad)).toThrow();
+
+    await syncOnce();
+    await syncOnce();
+    expect(tableRows("scope_keys").map((r) => r.key_epoch)).toEqual([0, 1]);
+
+    // A row sealed under the old key still opens on a new device.
+    tableRows("knowledge").push({
+      ...tableRows("knowledge")[0],
+      id: "k0",
+      logical_id: "k0",
+      title: Buffer.from(
+        crypto.seal(
+          old,
+          Buffer.from("old title"),
+          crypto.buildAad(ME, "knowledge", "title", "k0"),
+        ),
+      ).toString("base64"),
+      content: Buffer.from(
+        crypto.seal(
+          old,
+          Buffer.from("old content"),
+          crypto.buildAad(ME, "knowledge", "content", "k0"),
+        ),
+      ).toString("base64"),
+      content_hash: "old",
+      updated_at: nextTs(),
+    });
+    freshDevice();
+    await pullOnce(makeClient() as never);
+    expect(keystore.unlockWithPassphrase("pw")).toBe(true);
+    await syncOnce();
+    expect(syncData.currentKnowledgeRow("k0")?.content).toBe("old content");
+    expect(syncData.currentKnowledgeRow("k1")?.content).toBe("new content");
+    expect(tableRows("scope_keys")).toHaveLength(2); // no further key was made
+  });
+
+  test("two updated devices settle on one key when both make one at once", async () => {
+    await legacyAccount();
+    const theirs = await keystore.preparePersonalScopeKey(ME, 1);
+    const client = makeClient();
+    let raced = false;
+    const racing = {
+      from(table: string) {
+        const t = client.from(table);
+        if (table !== "scope_keys") return t;
+        return {
+          ...t,
+          insert(payload: Record<string, unknown>) {
+            if (!raced) {
+              raced = true;
+              tableRows("scope_keys").push({
+                scope_id: ME,
+                member_user_id: ME,
+                wrapped_dek: Buffer.from(theirs).toString("base64"),
+                key_epoch: 1,
+                is_deleted: false,
+                updated_at: nextTs(),
+              });
+            }
+            return t.insert(payload);
+          },
+        };
+      },
+    };
+    insertKnowledge("k1", "content");
+    await pushOnce(racing as never);
+    expect(raced).toBe(true);
+    const { id, w } = db()
+      .query(
+        "SELECT key_epoch AS id, wrapped_dek AS w FROM scope_keys WHERE key_epoch > 0",
+      )
+      .get() as { id: number; w: Uint8Array };
+    expect(id).toBe(1);
+    expect(same(w, theirs)).toBe(true);
+    expect(uploaded("k1").epoch).toBe(1);
+  });
+
+  test("uploads of encrypted tables wait while no own key can be stored", async () => {
+    await legacyAccount();
+    insertKnowledge("k1", "content");
+    upsertError = { message: "network down" };
+    await pushOnce(makeClient() as never);
+    upsertError = null;
+    expect(keystore.scopeKeyEpochs(ME)).toEqual([0]);
+    expect(tableRows("knowledge")).toHaveLength(0);
+    await pushOnce(makeClient() as never);
+    expect(uploaded("k1").epoch).toBe(1);
+  });
+
+  test("a planted key that does not open does not stop sync", async () => {
+    await legacyAccount();
+    await plant(crypto.generateDek(), 4);
+    const row = tableRows("scope_keys").at(-1) as RemoteRow;
+    row.wrapped_dek = Buffer.alloc(81, 2).toString("base64");
+    insertKnowledge("k1", "content");
+    await syncOnce();
+    expect(uploaded("k1").epoch).toBe(5);
+    await syncOnce();
+    expect((await keystore.loadPersonalScopeKeys(ME)).sealingEpoch).toBe(5);
+  });
+
+  test("an own key is not replaced by one that only claims to be", async () => {
+    keystore.setPassphrase("pw", PP);
+    await pushOnce(makeClient() as never);
+    const own = await keystore.getScopeKey(ME);
+    const other = crypto.generateIdentityKeypair();
+    const { publicKey } = keystore.getAccountIdentity();
+    const forged = await crypto.wrapDekAuthenticated(
+      { secretKey: other.secretKey, publicKey },
+      publicKey,
+      crypto.generateDek(),
+      { scopeId: ME, memberUserId: ME, keyEpoch: 0 },
+    );
+    Object.assign(tableRows("scope_keys")[0], {
+      wrapped_dek: Buffer.from(forged).toString("base64"),
+      content_hash: "changed",
+      updated_at: nextTs(),
+    });
+    await pullOnce(makeClient() as never);
+    expect(same(await keystore.getScopeKey(ME), own)).toBe(true);
+  });
+
+  test("a deleted escrow or key on the server changes nothing here", async () => {
+    keystore.setPassphrase("pw", PP);
+    await pushOnce(makeClient() as never);
+    const own = await keystore.getScopeKey(ME);
+    for (const table of ["account_escrow", "scope_keys"]) {
+      for (const row of tableRows(table))
+        Object.assign(row, {
+          is_deleted: true,
+          content_hash: null,
+          updated_at: nextTs(),
+        });
+    }
+    await pullOnce(makeClient() as never);
+    expect(keystore.encryptionState()).toBe("on");
+    expect(same(await keystore.getScopeKey(ME), own)).toBe(true);
+    insertKnowledge("k1", "still secret");
+    await pushOnce(makeClient() as never);
+    expect(JSON.stringify(tableRows("knowledge"))).not.toContain(
+      "still secret",
+    );
+  });
+
+  test("the same holds when the rows arrive through the same-timestamp path", async () => {
+    keystore.setPassphrase("pw", PP);
+    await pushOnce(makeClient() as never);
+    const own = await keystore.getScopeKey(ME);
+    // More than a page of rows at one instant sends the pull through drainTimestamp.
+    fixedTs = nextTs();
+    const wrapped = await wrapOf(crypto.generateDek());
+    for (let i = 0; i < 205; i++)
+      tableRows("scope_keys").push({
+        scope_id: ME,
+        member_user_id: `a${String(i).padStart(3, "0")}`,
+        wrapped_dek: wrapped,
+        key_epoch: 0,
+        is_deleted: false,
+        updated_at: fixedTs,
+      });
+    const mine = tableRows("scope_keys")[0];
+    Object.assign(mine, {
+      is_deleted: true,
+      content_hash: null,
+      updated_at: fixedTs,
+    });
+    // sort last, so that it is on the second page
+    for (const r of tableRows("scope_keys").slice(1))
+      r.member_user_id = `!${String(r.member_user_id)}`;
+    await pullOnce(makeClient() as never);
+    expect(same(await keystore.getScopeKey(ME), own)).toBe(true);
+  });
+
+  test("a member that the server adds to the personal scope gets no key", async () => {
+    keystore.setPassphrase("pw", PP);
+    await pushOnce(makeClient() as never);
+    const server = crypto.generateIdentityKeypair();
+    const FAKE = "99999999-9999-4999-8999-999999999999";
+    remote.set(
+      "scope_members",
+      [ME, FAKE].map((user_id) => ({
+        scope_id: ME,
+        user_id,
+        role: "admin",
+        updated_at: nextTs(),
+      })),
+    );
+    remote.set("identity_pub", [
+      {
+        user_id: FAKE,
+        public_key: Buffer.from(server.publicKey).toString("base64"),
+        updated_at: nextTs(),
+      },
+    ]);
+    await syncOnce();
+    expect(
+      db().query("SELECT COUNT(*) AS n FROM scope_members").get(),
+    ).toMatchObject({ n: 2 }); // the made-up member did arrive
+    expect(tableRows("scope_keys").map((r) => r.member_user_id)).toEqual([ME]);
+    expect(keystore.personalKeyWarnings(ME)).toEqual({
+      sharedWith: [],
+      foreignEpochs: [],
+    });
+  });
+
+  test("reports what an earlier version let through", async () => {
+    await legacyAccount();
+    expect(keystore.personalKeyWarnings(ME)).toEqual({
+      sharedWith: [],
+      foreignEpochs: [],
+    });
+    await plant(crypto.generateDek(), 1);
+    await pullOnce(makeClient() as never);
+    syncData.withApplying(() =>
+      keystore.putWrappedScopeKey(ME, "stranger", new Uint8Array(81), 0, 0),
+    );
+    await pushOnce(makeClient() as never); // moves on to an own key at epoch 2
+    expect(keystore.personalKeyWarnings(ME)).toEqual({
+      sharedWith: ["stranger"],
+      foreignEpochs: [1],
+    });
+    expect((await keystore.loadPersonalScopeKeys(ME)).sealingEpoch).toBe(2);
+  });
+});
+
 describe("knowledge wire encryption — C-4 (#825)", () => {
   const SCOPE = REMOTE_SCOPE; // == getCurrentUser().user_id in the mock
   const FAST = { t: 1, m: 256, p: 1 };

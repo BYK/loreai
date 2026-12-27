@@ -16,6 +16,12 @@
  *    passphrase (C-3 syncs the escrow + scope_keys rows). A per-device keypair /
  *    QR-PAKE pairing is the client-only alternative deferred to C-5.
  *
+ * Who may supply a key: the server stores the wraps, and a plain wrap can be made by
+ * anyone who knows the member's public key, the server included. So in the PERSONAL scope
+ * (scope == member) this device only SEALS under a DEK whose wrap proves that this
+ * account's own identity key made it (wrapDekAuthenticated). Wraps without that proof,
+ * which is all of them before it was added, still open what was sealed under them.
+ *
  * HPKE wrap/unwrap are async (WebCrypto), so DEK operations are async; escrow
  * (Argon2id + XChaCha) is sync.
  */
@@ -27,10 +33,14 @@ import {
   generateIdentityKeypair,
   generateKdfSalt,
   identityPublicKey,
+  isAuthenticatedWrap,
   type KdfParams,
   type Keypair,
   unwrapDek,
+  unwrapDekAuthenticated,
   unwrapWithKek,
+  type WrapContext,
+  wrapDekAuthenticated,
   wrapDekForMember,
   wrapWithKek,
 } from "./keys";
@@ -165,7 +175,10 @@ export function scopeKeyEpochs(
   ).map((r) => r.e);
 }
 
-/** The scope's current (highest) epoch this device can encrypt at; 0 if it holds no wrap yet. */
+/**
+ * The scope's highest epoch this device holds a wrap for; 0 if it holds none yet. For the
+ * personal scope this is NOT what to seal at, see {@link loadPersonalScopeKeys}.
+ */
 export function currentScopeEpoch(
   scopeId: string,
   memberUserId: string = scopeId,
@@ -186,6 +199,13 @@ export function getScopeKey(
   memberUserId: string = scopeId,
   opts?: { mint?: boolean; epoch?: number },
 ): Promise<Uint8Array> {
+  if (
+    opts?.epoch === undefined &&
+    scopeId === memberUserId &&
+    scopeKeyEpochs(scopeId).length > 0
+  ) {
+    return personalSealingKey(scopeId);
+  }
   const epoch = opts?.epoch ?? currentScopeEpoch(scopeId, memberUserId);
   const ckey = dekKey(scopeId, epoch);
   const cached = dekCache.get(ckey);
@@ -221,6 +241,166 @@ export function getScopeKey(
   return p;
 }
 
+/** Unwrap a stored wrap. An authenticated one opens only if this account made it. */
+function openStoredWrap(
+  id: Keypair,
+  wrapped: Uint8Array,
+  ctx: WrapContext,
+): Promise<Uint8Array> {
+  return isAuthenticatedWrap(wrapped)
+    ? unwrapDekAuthenticated(id.secretKey, id.publicKey, wrapped, ctx)
+    : unwrapDek(id.secretKey, wrapped);
+}
+
+/** Wrap a personal-scope DEK so that this account's other devices can tell we made it. */
+function wrapPersonalScopeKey(
+  id: Keypair,
+  dek: Uint8Array,
+  userId: string,
+  keyEpoch: number,
+): Promise<Uint8Array> {
+  return wrapDekAuthenticated(id, id.publicKey, dek, {
+    scopeId: userId,
+    memberUserId: userId,
+    keyEpoch,
+  });
+}
+
+export interface PersonalScopeKeys {
+  /** The epoch to seal at: the highest one this account made itself. Null if none. */
+  sealingEpoch: number | null;
+  /** Every epoch that opens, including ones we only read with. */
+  deks: Map<number, Uint8Array>;
+}
+
+/**
+ * All keys of the personal scope. Reads the stored wraps directly rather than through the
+ * DEK cache, so the key we seal with is always the one whose origin was just checked.
+ */
+export async function loadPersonalScopeKeys(
+  userId: string,
+): Promise<PersonalScopeKeys> {
+  const id = getAccountIdentity();
+  const rows = db()
+    .query(
+      "SELECT wrapped_dek AS w, key_epoch AS e FROM scope_keys WHERE scope_id = ? AND member_user_id = ? ORDER BY key_epoch",
+    )
+    .all(userId, userId) as { w: unknown; e: number }[];
+  const deks = new Map<number, Uint8Array>();
+  let sealingEpoch: number | null = null;
+  for (const row of rows) {
+    const wrapped = toU8(row.w);
+    try {
+      const dek = await openStoredWrap(id, wrapped, {
+        scopeId: userId,
+        memberUserId: userId,
+        keyEpoch: row.e,
+      });
+      deks.set(row.e, dek);
+      if (isAuthenticatedWrap(wrapped)) sealingEpoch = row.e;
+    } catch {
+      // One bad wrap must not take the others down with it.
+    }
+  }
+  return { sealingEpoch, deks };
+}
+
+async function personalSealingKey(userId: string): Promise<Uint8Array> {
+  const { sealingEpoch, deks } = await loadPersonalScopeKeys(userId);
+  const dek = sealingEpoch === null ? undefined : deks.get(sealingEpoch);
+  if (!dek) throw new ScopeKeyUnavailable(userId, userId);
+  return dek;
+}
+
+/**
+ * Make a fresh personal-scope key for `keyEpoch`, wrapped but NOT stored. The sync engine
+ * stores it once the server has accepted it, so two devices never seal under different
+ * keys for the same epoch.
+ */
+export async function preparePersonalScopeKey(
+  userId: string,
+  keyEpoch: number,
+): Promise<Uint8Array> {
+  return wrapPersonalScopeKey(
+    getAccountIdentity(),
+    generateDek(),
+    userId,
+    keyEpoch,
+  );
+}
+
+/**
+ * Whether a pulled wrap may be stored. Once this device holds a personal key it can prove
+ * is its own, only another such key may take its place.
+ */
+export async function acceptsRemoteScopeKey(
+  scopeId: string,
+  memberUserId: string,
+  keyEpoch: number,
+  wrapped: Uint8Array,
+): Promise<boolean> {
+  if (!holdsOwnScopeKey(scopeId, memberUserId, keyEpoch)) return true;
+  if (!isAuthenticatedWrap(wrapped) || !hasAccountIdentity()) return false;
+  try {
+    await openStoredWrap(getAccountIdentity(), wrapped, {
+      scopeId,
+      memberUserId,
+      keyEpoch,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True if this device holds an authenticated personal wrap for that epoch. */
+export function holdsOwnScopeKey(
+  scopeId: string,
+  memberUserId: string,
+  keyEpoch: number,
+): boolean {
+  if (scopeId !== memberUserId) return false;
+  const row = db()
+    .query(
+      "SELECT wrapped_dek AS w FROM scope_keys WHERE scope_id = ? AND member_user_id = ? AND key_epoch = ?",
+    )
+    .get(scopeId, memberUserId, keyEpoch) as { w: unknown } | undefined;
+  return !!row && isAuthenticatedWrap(toU8(row.w));
+}
+
+/**
+ * Signs that a personal key was exposed by a version that did not check where keys come
+ * from: `sharedWith` lists other accounts this device wrapped the personal key to, and
+ * `foreignEpochs` the epochs whose key was not made by this account. Lore itself never
+ * did either: personal keys were only ever made at epoch 0.
+ */
+export function personalKeyWarnings(userId: string): {
+  sharedWith: string[];
+  foreignEpochs: number[];
+} {
+  const rows = db()
+    .query(
+      "SELECT member_user_id AS m, key_epoch AS e, wrapped_dek AS w FROM scope_keys WHERE scope_id = ? ORDER BY member_user_id, key_epoch",
+    )
+    .all(userId) as { m: string; e: number; w: unknown }[];
+  return {
+    sharedWith: [
+      ...new Set(rows.filter((r) => r.m !== userId).map((r) => r.m)),
+    ],
+    foreignEpochs: rows
+      .filter(
+        (r) => r.m === userId && r.e > 0 && !isAuthenticatedWrap(toU8(r.w)),
+      )
+      .map((r) => r.e),
+  };
+}
+
+function assertShareable(scopeId: string, selfUserId: string): void {
+  if (scopeId === selfUserId) {
+    throw new Error("the personal encryption key is never shared");
+  }
+}
+
 async function loadOrCreateScopeKey(
   scopeId: string,
   memberUserId: string,
@@ -229,6 +409,7 @@ async function loadOrCreateScopeKey(
 ): Promise<Uint8Array> {
   const kEpoch = keystoreEpoch;
   const id = getAccountIdentity();
+  const ctx: WrapContext = { scopeId, memberUserId, keyEpoch: epoch };
   // Only persist into the shared cache if no lock()/identity-swap happened while we
   // were awaiting — otherwise a stale key would leak back in after invalidation. The
   // caller that requested this DEK still receives it (it asked before the reset).
@@ -241,7 +422,7 @@ async function loadOrCreateScopeKey(
     )
     .get(scopeId, memberUserId, epoch) as { w: unknown } | undefined;
   if (row) {
-    const dek = await unwrapDek(id.secretKey, toU8(row.w));
+    const dek = await openStoredWrap(id, toU8(row.w), ctx);
     cache(dek);
     return dek;
   }
@@ -252,7 +433,10 @@ async function loadOrCreateScopeKey(
     throw new ScopeKeyUnavailable(scopeId, memberUserId);
   }
   const dek = generateDek();
-  const wrapped = await wrapDekForMember(id.publicKey, dek);
+  const wrapped =
+    scopeId === memberUserId
+      ? await wrapPersonalScopeKey(id, dek, scopeId, epoch)
+      : await wrapDekForMember(id.publicKey, dek);
   const now = Date.now();
   // ON CONFLICT DO NOTHING: if an epoch-0 row already exists — a concurrent writer won the race —
   // keep theirs and never clobber. Read the persisted row back and unwrap THAT so every caller
@@ -270,7 +454,7 @@ async function loadOrCreateScopeKey(
       "SELECT wrapped_dek AS w FROM scope_keys WHERE scope_id = ? AND member_user_id = ? AND key_epoch = 0",
     )
     .get(scopeId, memberUserId) as { w: unknown };
-  const finalDek = await unwrapDek(id.secretKey, toU8(stored.w));
+  const finalDek = await openStoredWrap(id, toU8(stored.w), ctx);
   cache(finalDek);
   return finalDek;
 }
@@ -388,6 +572,7 @@ export async function wrapScopeKeyForMember(
   memberUserId: string,
   memberPublicKey: Uint8Array,
 ): Promise<void> {
+  assertShareable(scopeId, selfUserId);
   const dek = await getScopeKey(scopeId, selfUserId, { mint: false });
   const epochOf = (member: string): number | undefined =>
     (
@@ -432,6 +617,7 @@ export async function mintEphemeralInviteWrap(
   selfUserId: string,
   ephKeypair: { publicKey: Uint8Array },
 ): Promise<void> {
+  assertShareable(scopeId, selfUserId);
   const dek = await getScopeKey(scopeId, selfUserId, { mint: false });
   const epoch = currentScopeEpoch(scopeId, selfUserId);
   const wrapped = await wrapDekForMember(ephKeypair.publicKey, dek);

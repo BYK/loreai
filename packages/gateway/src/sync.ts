@@ -182,7 +182,8 @@ type EncMode = "off" | "locked" | "on";
 // device can decrypt; `currentEpoch` is the highest — what new content seals at.
 type EncCtx = {
   scope: string;
-  currentEpoch: number;
+  /** Null when no key here may be used to seal, only to open (personal scope). */
+  currentEpoch: number | null;
   deks: Map<number, Uint8Array>;
 } | null;
 /** A per-table snapshot of the encryption state handed to the (sync) apply path. */
@@ -215,13 +216,16 @@ export function makeEncryptionResolver() {
     let result: EncCtx = null;
     try {
       const me = await personalScope();
-      if (me) {
+      if (me && scope === me) {
+        // Personal: seal only under a key this account made itself. Never minted here;
+        // ensurePersonalScopeKey does that, together with the server.
+        const keys = await keystore.loadPersonalScopeKeys(me);
+        result = { scope, currentEpoch: keys.sealingEpoch, deks: keys.deks };
+      } else if (me) {
         // Pre-resolve EVERY epoch's DEK once (few epochs; keystore-cached). Keeps encrypt/decrypt
-        // SYNC. `mint` is true ONLY for the caller's OWN (personal) scope, which may originate its
-        // DEK; a TEAM scope MUST use the existing wrap (mint:false) — minting a fresh team DEK
+        // SYNC. A TEAM scope MUST use the existing wrap (mint:false) — minting a fresh team DEK
         // would diverge from the real key. A team scope with no wrap yet → ScopeKeyUnavailable →
         // null → defer.
-        const mint = scope === me;
         // Enumerate epochs for OUR wrap (keyed by our uid `me`), not by the scope — a team
         // member's wraps live under member_user_id = me, so scopeKeyEpochs(scope) alone returns
         // [] and would collapse `deks` to only epoch 0, breaking decrypt of rotated-team content
@@ -232,7 +236,7 @@ export function makeEncryptionResolver() {
         for (const e of epochs.length ? epochs : [currentEpoch]) {
           deks.set(
             e,
-            await keystore.getScopeKey(scope, me, { epoch: e, mint }),
+            await keystore.getScopeKey(scope, me, { epoch: e, mint: false }),
           );
         }
         result = { scope, currentEpoch, deks };
@@ -263,8 +267,9 @@ export function sealString(
   aad: Uint8Array,
   value: string,
 ): string {
-  const dek = ctx.deks.get(ctx.currentEpoch);
-  if (!dek)
+  const dek =
+    ctx.currentEpoch === null ? undefined : ctx.deks.get(ctx.currentEpoch);
+  if (ctx.currentEpoch === null || !dek)
     throw new Error(
       `encrypt: no DEK for ${ctx.scope} epoch ${ctx.currentEpoch}`,
     );
@@ -376,6 +381,7 @@ export async function pushOnce(
 ): Promise<SyncResult> {
   if (!syncData.isLocalSyncContext()) return emptySyncResult();
   const res: SyncResult = { pushed: 0, pulled: 0, conflicts: 0, skipped: 0 };
+  await ensurePersonalScopeKey(client);
   const enc = makeEncryptionResolver();
   for (const meta of syncData.syncedTablesFor(syncData.currentSyncTier())) {
     // Pull-only tables (e.g. profiles) are server-authoritative: the client only
@@ -622,7 +628,7 @@ async function pushEntry(
     if (mode === "on") {
       if (!targetScope) return "stop";
       const ctx = await enc.ctxForScope(targetScope);
-      if (!ctx) return "stop";
+      if (!ctx || ctx.currentEpoch === null) return "stop";
       encCtx = ctx;
     }
   }
@@ -876,6 +882,11 @@ export async function pullOnce(
           const rid = syncData.rowIdOf(meta.table, remote);
           if (ms < cursor.ms || (ms === cursor.ms && rid <= cursor.id))
             continue;
+          if (!(await acceptsPulledKeyRow(meta, remote))) {
+            cursor = { ms, id: rid };
+            advanced = true;
+            continue;
+          }
           const rowEnc = await rowEncFor(remote);
           try {
             applyRemote(meta, remote, res, touchedFts, rowEnc);
@@ -948,6 +959,130 @@ export async function pullOnce(
 }
 
 /**
+ * Whether a pulled row of the key tables may be applied. The server only stores these; it
+ * has no say over which keys this device uses:
+ *  - A deletion is never applied. Lore never deletes these rows for this device's own
+ *    use, and dropping the escrow would turn encryption off (encryptionState).
+ *  - A key may not replace one that this account provably made (acceptsRemoteScopeKey).
+ */
+async function acceptsPulledKeyRow(
+  meta: syncData.SyncTableMeta,
+  remote: Record<string, unknown>,
+): Promise<boolean> {
+  if (meta.table !== "account_escrow" && meta.table !== "scope_keys")
+    return true;
+  if (remote.is_deleted === true || remote.is_deleted === 1) {
+    log.notice(`sync: ignored a remote deletion in ${meta.table}`);
+    return false;
+  }
+  if (meta.table === "account_escrow") return true;
+  const accepted = await keystore.acceptsRemoteScopeKey(
+    asString(remote.scope_id),
+    asString(remote.member_user_id),
+    Number(remote.key_epoch ?? 0),
+    new Uint8Array(Buffer.from(asString(remote.wrapped_dek), "base64")),
+  );
+  if (!accepted)
+    log.notice(
+      `sync: ignored a replacement for this account's own key (epoch ${asString(remote.key_epoch)})`,
+    );
+  return accepted;
+}
+
+let personalKeyWarned = false;
+
+/** Tell the user, once per process, if an older version let the personal key out. */
+function warnAboutPersonalKey(userId: string): void {
+  if (personalKeyWarned) return;
+  const { sharedWith, foreignEpochs } = keystore.personalKeyWarnings(userId);
+  if (sharedWith.length === 0 && foreignEpochs.length === 0) return;
+  personalKeyWarned = true;
+  log.notice(
+    "sync: the sync server may have been able to read your personal data. " +
+      "Run `lore sync status` for details.",
+  );
+}
+
+/**
+ * Make sure this device has a personal key that it may seal with: one whose wrap proves
+ * that this account made it. Runs before any push. Accounts from before that proof existed
+ * get a new key epoch here, once; the old epochs stay readable.
+ *
+ * The new wrap is stored locally only after the server took it. If another device was
+ * faster (23505), we use that device's key instead. On any failure nothing is stored, and
+ * pushes of encrypted tables wait, because the personal scope then has no sealing epoch.
+ */
+export async function ensurePersonalScopeKey(
+  client: SupabaseClient,
+): Promise<void> {
+  if (!syncData.isLocalSyncContext()) return;
+  if (keystore.encryptionState() !== "on") return;
+  try {
+    const me = (await getCurrentUser())?.user_id;
+    if (!me) return;
+    warnAboutPersonalKey(me);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if ((await keystore.loadPersonalScopeKeys(me)).sealingEpoch !== null)
+        return;
+      const { data, error } = await client
+        .from("scope_keys")
+        .select("*")
+        .eq("scope_id", me)
+        .eq("member_user_id", me);
+      if (error) throw new Error(error.message);
+      const meta = tableMeta("scope_keys");
+      let next = 0;
+      for (const remote of (data ?? []) as Array<Record<string, unknown>>) {
+        next = Math.max(next, Number(remote.key_epoch ?? 0) + 1);
+        if (await acceptsPulledKeyRow(meta, remote))
+          syncData.applyRemoteScopeKey(remote);
+      }
+      for (const epoch of keystore.scopeKeyEpochs(me))
+        next = Math.max(next, epoch + 1);
+      if ((await keystore.loadPersonalScopeKeys(me)).sealingEpoch !== null)
+        return;
+
+      const updatedAt = Date.now();
+      const row = {
+        scope_id: me,
+        member_user_id: me,
+        wrapped_dek: await keystore.preparePersonalScopeKey(me, next),
+        key_epoch: next,
+        updated_at: updatedAt,
+      };
+      const hash = syncData.contentHash("scope_keys", {
+        ...row,
+        wrapped_dek: Buffer.from(row.wrapped_dek),
+      });
+      const { error: insertError } = await client.from("scope_keys").insert({
+        ...toRemoteRow("scope_keys", row),
+        is_deleted: false,
+        content_hash: hash,
+        revision: 1,
+      });
+      if (insertError?.code === "23505") continue; // another device was first
+      if (insertError) throw new Error(insertError.message);
+      syncData.withApplying(() =>
+        keystore.putWrappedScopeKey(me, me, row.wrapped_dek, next, updatedAt),
+      );
+      syncData.setSyncState("scope_keys", syncData.rowIdOf("scope_keys", row), {
+        content_hash: hash,
+        revision: 1,
+        remote_updated_at: null,
+      });
+      return;
+    }
+    throw new Error(
+      "the server and this device disagree about the current key",
+    );
+  } catch (e) {
+    log.notice(
+      `sync: no encryption key to upload with yet: ${(e as Error).message}`,
+    );
+  }
+}
+
+/**
  * Drain rows that share exactly `iso` (one millisecond) beyond `cursor.id`,
  * paging by id keyset (`updated_at == iso AND id > lastId`). Used when >PAGE
  * rows collide on one timestamp so the primary `gte` page can't advance.
@@ -1009,7 +1144,8 @@ async function drainTimestamp(
       const rid = syncData.rowIdOf(meta.table, remote);
       const rowEnc = await rowEncFor(remote); // E-5-F2: per-row (per-scope) DEK
       try {
-        applyRemote(meta, remote, res, touchedFts, rowEnc);
+        if (await acceptsPulledKeyRow(meta, remote))
+          applyRemote(meta, remote, res, touchedFts, rowEnc);
       } catch (e) {
         // Same resolve-or-skip as the primary loop (incl. #1217 alias convergence) so
         // the drain path — used when >PAGE rows share one exact ms — can't diverge or
@@ -1439,12 +1575,14 @@ export async function reconcileScopeWraps(
   if (!u) return { wrapped: 0 };
   const self = u.user_id;
   // Team scopes I administer AND hold a DEK for (a scope_keys row for myself → I can wrap).
+  // Never my personal scope: the member list comes from the server, and nobody else belongs
+  // in it.
   const adminScopes = db()
     .query(
       `SELECT DISTINCT sm.scope_id AS scopeId
          FROM scope_members sm
          JOIN scope_keys sk ON sk.scope_id = sm.scope_id AND sk.member_user_id = sm.user_id
-        WHERE sm.user_id = ? AND sm.role = 'admin'`,
+        WHERE sm.user_id = ? AND sm.role = 'admin' AND sm.scope_id <> sm.user_id`,
     )
     .all(self) as { scopeId: string }[];
   if (adminScopes.length === 0) return { wrapped: 0 };
