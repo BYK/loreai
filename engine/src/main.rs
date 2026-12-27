@@ -1,26 +1,29 @@
 //! Lore's memory engine: the server, and the thin client that agents talk to.
 mod client;
 mod code;
+mod crypto;
 mod harness;
+mod http;
 mod install;
 mod mcp;
 mod paths;
 mod project;
+mod relay;
 mod server;
 mod sync;
 mod text;
 mod wire;
 
 use anyhow::{Context, Result, bail};
-use client::{Client, Login};
-use code::Code;
+use client::{Client, Login, is_open_to_listeners};
 use server::accounts::Accounts;
 use std::io::{BufRead, IsTerminal, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use text::plural;
-use wire::{Recall, Scope, Status, StatusRequest};
+use wire::{Link, PassRequest, Recall, Scope, Status, StatusRequest};
 
 const HELP: &str = "\
 Lore's memory engine: one memory for all your coding agents and devices.
@@ -28,6 +31,7 @@ Lore's memory engine: one memory for all your coding agents and devices.
 On the server
   lore-engine serve                 Start it
   lore-engine account add <name>    Make an account and show its code, once
+              [--code]              ... or for a code or pass that you have. Asks for it
   lore-engine account list
   lore-engine account remove <name> [--yes]
                                     Delete an account and all its memory
@@ -44,12 +48,30 @@ On each device
   lore-engine status                What the server has
   lore-engine mcp                   What the agents start
 
+With a server on each device
+  lore-engine link <address>        Keep it in step with your other ones, through a
+                                    relay that cannot read anything
+  lore-engine unlink                Stop that
+  lore-engine pass add <name> [--read-only]
+                                    Make a pass, which signs a sandbox in to this
+                                    project and to nothing else
+  lore-engine pass list
+  lore-engine pass remove <name>    Keep what is new from it
+
+The relay
+  lore-engine relay serve           Start it
+  lore-engine relay invite          Let one more account in
+
 The server reads LORE_LISTEN (127.0.0.1:7411) and LORE_DATA (~/.local/share/lore-server),
-and where to embed text: see the README.";
+and where to embed text: see the README. The relay reads LORE_RELAY_LISTEN (127.0.0.1:7412)
+and LORE_RELAY_DATA (~/.local/share/lore-relay).";
 
 /// How long to wait for an agent that is sending sessions on this device.
 const SYNC_PATIENCE: Duration = Duration::from_secs(10);
 const DEFAULT_LISTEN: &str = "127.0.0.1:7411";
+const DEFAULT_RELAY_LISTEN: &str = "127.0.0.1:7412";
+/// The last lines of a session should get out, but not keep a machine busy for ever.
+const LAST_PATIENCE: Duration = Duration::from_secs(30 * 60);
 
 fn main() -> ExitCode {
     // `lore-engine recall x | head` should end quietly and not with a panic.
@@ -86,6 +108,8 @@ fn run(args: &[String]) -> Result<()> {
     let allowed: &[&str] = match words.as_slice() {
         ["connect"] | ["account", "remove", _] => &["--yes"],
         ["recall", ..] | ["sync"] => &["--all"],
+        ["account", "add", _] => &["--code"],
+        ["pass", "add", _] => &["--read-only"],
         _ => &["--help", "--version"],
     };
     if flags.contains(&"--help") {
@@ -100,11 +124,24 @@ fn run(args: &[String]) -> Result<()> {
         [] if has("--version") => println!("lore-engine {}", env!("CARGO_PKG_VERSION")),
         [] | ["help"] => println!("{HELP}"),
         ["serve"] => {
-            let listen = setting("LORE_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.into());
-            let listen = listen
-                .parse()
-                .with_context(|| format!("LORE_LISTEN is not like {DEFAULT_LISTEN}"))?;
-            server::serve(&server_data(), listen)?;
+            server::serve(&server_data(), listen("LORE_LISTEN", DEFAULT_LISTEN)?)?;
+        }
+        ["relay", "serve"] => {
+            relay::serve(
+                &relay_data(),
+                listen("LORE_RELAY_LISTEN", DEFAULT_RELAY_LISTEN)?,
+            )?;
+        }
+        ["relay", "invite"] => {
+            println!("{}", relay::invite(&relay_data())?);
+            eprintln!(
+                "\nThis invite lets one account use the relay. `lore-engine link` asks for it."
+            );
+        }
+        ["account", "add", name] if has("--code") => {
+            let (code, _) = code::parse(&ask_for("Code or pass")?)?;
+            Accounts::open(&server_data())?.add_with(name, &code)?;
+            println!("Added {name}. Sign in with the same code or pass.");
         }
         ["account", "add", name] => {
             let code = Accounts::open(&server_data())?.add(name)?;
@@ -138,10 +175,18 @@ fn run(args: &[String]) -> Result<()> {
                 sync::forget(&device.status()?.account)?;
             }
             device.sync()?;
+            device.exchange(Instant::now() + LAST_PATIENCE)?;
         }
+        ["link", address] => link(address)?,
+        ["unlink"] => {
+            Client::new(&Login::load()?)?.unlink()?;
+            println!("This engine is on its own now. It keeps what it has, and so does the relay.");
+        }
+        ["pass", ask @ ..] => pass(ask, has("--read-only"))?,
         ["recall", query @ ..] if !query.is_empty() => {
             let device = Device::load()?;
             device.sync()?;
+            device.exchange(Instant::now())?;
             let recall = Recall {
                 query: query.join(" "),
                 scope: if has("--all") {
@@ -164,12 +209,15 @@ fn run(args: &[String]) -> Result<()> {
         ["status"] => {
             let device = Device::load()?;
             device.sync()?;
+            device.exchange(Instant::now())?;
             show(&device, &device.status()?);
         }
         ["mcp"] => mcp::serve()?,
         [mcp::LAST_SYNC] => {
             std::thread::sleep(Duration::from_secs(1));
-            Device::load()?.sync()?;
+            let device = Device::load()?;
+            device.sync()?;
+            device.exchange(Instant::now() + LAST_PATIENCE)?;
         }
         _ => bail!("cannot do that. Run `lore-engine --help`"),
     }
@@ -180,12 +228,27 @@ fn setting(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+fn listen(name: &str, usual: &str) -> Result<SocketAddr> {
+    let listen = setting(name).unwrap_or_else(|| usual.into());
+    listen
+        .parse()
+        .with_context(|| format!("{name} is not like {usual}"))
+}
+
 fn server_data() -> PathBuf {
-    setting("LORE_DATA").map_or_else(
+    data_of("LORE_DATA", "lore-server")
+}
+
+fn relay_data() -> PathBuf {
+    data_of("LORE_RELAY_DATA", "lore-relay")
+}
+
+fn data_of(name: &str, usual: &str) -> PathBuf {
+    setting(name).map_or_else(
         || {
             setting("XDG_DATA_HOME")
                 .map_or_else(|| paths::home().join(".local/share"), PathBuf::from)
-                .join("lore-server")
+                .join(usual)
         },
         PathBuf::from,
     )
@@ -250,6 +313,39 @@ impl Device {
         }
         Ok(())
     }
+
+    /// Lets the engine talk to its relay, and waits for that until `patience` ends.
+    /// Trouble there takes nothing away from what is here.
+    fn exchange(&self, patience: Instant) -> Result<()> {
+        let show = std::io::stderr().is_terminal();
+        let mut synced = self.client.exchange()?;
+        while synced.running && Instant::now() < patience {
+            if show {
+                eprint!("\rSending and fetching memory. The first time takes longer.");
+            }
+            synced = self.client.exchange()?;
+        }
+        if synced.running {
+            eprintln!("\nStill sending and fetching memory, so there may be more soon.");
+        }
+        Ok(())
+    }
+
+    fn link(
+        &self,
+        address: &str,
+        pass: Option<wire::PassFor>,
+        invite: Option<String>,
+    ) -> Result<bool> {
+        let (code, _) = self.login.secrets()?;
+        let link = Link {
+            address: address.to_string(),
+            token: code.relay_token(),
+            secret: code.identity(),
+            pass,
+        };
+        self.client.link(link, invite)
+    }
 }
 
 fn show(device: &Device, status: &Status) {
@@ -267,6 +363,18 @@ fn show(device: &Device, status: &Status) {
             plural(status.embedded, "passage"),
             status.waiting
         ),
+    }
+    if let Some(link) = &status.link {
+        let only = link.only.as_ref().map(|p| format!(" for {p} only"));
+        println!(
+            "In step with other engines{} through {}, {} to send",
+            only.unwrap_or_default(),
+            link.address,
+            plural(link.unsent, "passage")
+        );
+        if let Some(trouble) = &link.trouble {
+            println!("  Trouble: {trouble}");
+        }
     }
     println!(
         "This project ({}): {}",
@@ -300,27 +408,109 @@ fn confirm(question: &str, usual: bool, yes: bool) -> Result<bool> {
     })
 }
 
-fn login(url: &str) -> Result<()> {
-    // Asked for and not an argument, so it stays out of the shell's history.
+/// Asked for and not an argument, so it stays out of the shell's history.
+fn ask_for(what: &str) -> Result<String> {
     if std::io::stdin().is_terminal() {
-        print!("Code: ");
+        print!("{what}: ");
         std::io::stdout().flush()?;
     }
-    let mut code = String::new();
-    std::io::stdin().lock().read_line(&mut code)?;
-    let login = Login::new(url, &Code::parse(&code)?)?;
-    if login.is_open_to_listeners() {
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(answer.trim().to_string())
+}
+
+fn login(url: &str) -> Result<()> {
+    let login = Login::new(url, &ask_for("Code or pass")?)?;
+    if is_open_to_listeners(&login.url) {
         eprintln!(
             "Careful: with http:// anyone on the way can read your code and your sessions. Use \
              https:// unless this network is yours, such as a VPN."
         );
     }
     let device = Device::with(login)?;
-    let status = device.status()?;
+    device.status()?;
+    if let (_, Some(pass)) = device.login.secrets()?
+        && !device.link(&pass.relay, Some(pass.opens), None)?
+    {
+        bail!("this pass is no longer valid");
+    }
+    device.exchange(Instant::now())?;
     device.login.save()?;
     println!("Signed in as {}. The server has:", device.login.device);
-    show(&device, &status);
+    show(&device, &device.status()?);
     println!("\nNext: `lore-engine connect`");
+    Ok(())
+}
+
+fn link(url: &str) -> Result<()> {
+    let device = Device::load()?;
+    let (_, pass) = device.login.secrets()?;
+    let url = client::address(url)?;
+    if is_open_to_listeners(&url) {
+        eprintln!(
+            "With http:// others on the way can use your place at this relay. They cannot read \
+             your memory. Better use https://."
+        );
+    }
+    let opens = pass.map(|p| p.opens);
+    if !device.link(&url, opens.clone(), None)? {
+        eprintln!(
+            "The relay does not know you yet. `lore-engine relay invite` there makes an invite."
+        );
+        let invite = ask_for("Invite")?;
+        if invite.is_empty() || !device.link(&url, opens, Some(invite))? {
+            bail!("this needs an invite");
+        }
+    }
+    device.sync()?;
+    device.exchange(Instant::now() + LAST_PATIENCE)?;
+    show(&device, &device.status()?);
+    Ok(())
+}
+
+fn pass(ask: &[&str], read_only: bool) -> Result<()> {
+    let device = Device::load()?;
+    let project = device.project.key.clone();
+    match ask {
+        ["add", name] => {
+            let name = name.to_string();
+            let ask = PassRequest::Add {
+                project: project.clone(),
+                name: name.clone(),
+                read_only,
+            };
+            println!("{}", device.client.passes(&ask)?);
+            eprintln!(
+                "\nThis is the pass {name} for {project}. It is shown only now. Whoever has it can \
+                 read{} the memory of this project, and of no other. To use it, start an engine \
+                 there:\n  \
+                 lore-engine account add {name} --code\n  \
+                 lore-engine serve\n  \
+                 lore-engine login http://{DEFAULT_LISTEN}",
+                if read_only { "" } else { " and add to" }
+            );
+        }
+        ["list"] => {
+            let list = device.client.passes(&PassRequest::List {
+                project: project.clone(),
+            })?;
+            if list.is_empty() {
+                println!("{project} has no passes.");
+            }
+            print!("{list}");
+        }
+        ["remove", name] => {
+            let name = name.to_string();
+            device.client.passes(&PassRequest::Remove {
+                project,
+                name: name.clone(),
+            })?;
+            println!(
+                "Removed {name}. It gets nothing new. What it has already fetched stays there."
+            );
+        }
+        _ => bail!("cannot do that. Run `lore-engine --help`"),
+    }
     Ok(())
 }
 
@@ -335,6 +525,12 @@ fn connect(yes: bool) -> Result<()> {
         device.login.url
     );
     let status = device.status()?;
+    if let Some(link) = &status.link {
+        println!(
+            "  - let that server pass them on to your other engines, sealed, through {}",
+            link.address
+        );
+    }
     if let Some(model) = &status.embeddings {
         println!("  - let that server send the talk in them on to be embedded ({model})");
     }
@@ -364,6 +560,7 @@ fn connect(yes: bool) -> Result<()> {
         }
     }
     device.sync()?;
+    device.exchange(Instant::now())?;
     println!();
     show(&device, &device.status()?);
     println!(

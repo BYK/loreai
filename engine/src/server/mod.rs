@@ -4,21 +4,23 @@
 //! request, so after a restart nothing can be read until a client comes back.
 pub mod accounts;
 mod embed;
+mod exchange;
 mod search;
 mod store;
 mod vectors;
 
 use crate::code::sha256_hex;
+use crate::http::{self, Body, Error, blocking};
 use crate::text::plural;
 use crate::wire::{
-    Failure, KEY_HEADER, Read, Recall, Scope, Status, StatusRequest, Text, Upload, Uploaded,
+    KEY_HEADER, LinkRequest, Linked, PassRequest, Read, Recall, Scope, Status, StatusRequest,
+    Synced, Text, Upload, Uploaded,
 };
 use accounts::Accounts;
-use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use anyhow::Result;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use embed::{BATCH_BYTES, BATCH_COUNT, Embedder};
@@ -29,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store::{Store, Waiting, WrongKey};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_LIMIT: usize = 20;
@@ -38,6 +40,8 @@ const MAX_QUERY_CHARS: usize = 4_000;
 /// A store that nobody used for this long is closed, and its key forgotten.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 const SWEEP: Duration = Duration::from_secs(30);
+/// How long an answer waits for a round with the relay.
+const ROUND: Duration = Duration::from_secs(15);
 /// Embedding requests at once, over all accounts.
 const EMBED_AT_ONCE: usize = 4;
 /// After this many failures in a row, wait for the account's next request.
@@ -61,53 +65,12 @@ struct Open {
 struct Memory {
     store: Store,
     embedding: AtomicBool,
+    /// Held by whoever talks to the relay.
+    relay: tokio::sync::Mutex<()>,
+    round: watch::Sender<Synced>,
 }
 
 type App = Arc<Server>;
-
-// --- Errors ----------------------------------------------------------------
-
-struct Error(StatusCode, String);
-
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
-        (self.0, Json(Failure { error: self.1 })).into_response()
-    }
-}
-
-impl From<anyhow::Error> for Error {
-    fn from(why: anyhow::Error) -> Error {
-        if why.is::<WrongKey>() {
-            return Error(StatusCode::FORBIDDEN, why.to_string());
-        }
-        // SQLite's messages name tables and columns, never their contents.
-        eprintln!("request failed: {why:#}");
-        Error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the server could not do that. Its log says why".into(),
-        )
-    }
-}
-
-/// A body that does not parse is answered like every other failure.
-struct Body<T>(T);
-
-impl<T: serde::de::DeserializeOwned> FromRequest<App> for Body<T> {
-    type Rejection = Error;
-
-    async fn from_request(request: Request, app: &App) -> Result<Body<T>, Error> {
-        match Json::from_request(request, app).await {
-            Ok(Json(body)) => Ok(Body(body)),
-            Err(why) => Err(Error(why.status(), "the request makes no sense".into())),
-        }
-    }
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work).await?
-}
 
 // --- Accounts and stores ---------------------------------------------------
 
@@ -124,21 +87,15 @@ impl FromRequestParts<App> for Mine {
 }
 
 async fn enter(app: &App, headers: &HeaderMap) -> Result<Arc<Memory>, Error> {
-    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
-    let token = text(header::AUTHORIZATION.as_str()).and_then(|v| v.strip_prefix("Bearer "));
-    let unknown = || {
-        Error(
-            StatusCode::UNAUTHORIZED,
-            "this server does not know you".into(),
-        )
-    };
-    let hash = sha256_hex(token.ok_or_else(unknown)?.as_bytes());
-    let key = text(KEY_HEADER).ok_or_else(unknown)?.to_string();
+    let hash = sha256_hex(http::token(headers)?.as_bytes());
+    let key = http::text(headers, KEY_HEADER)
+        .ok_or_else(Error::unknown)?
+        .to_string();
     let id = {
         let app = app.clone();
         blocking(move || app.accounts.find(&hash)).await?
     };
-    let id = id.ok_or_else(unknown)?;
+    let id = id.ok_or_else(Error::unknown)?;
     let slot = {
         let mut open = app.open.lock().unwrap_or_else(|e| e.into_inner());
         open.entry(id.clone()).or_default().clone()
@@ -146,7 +103,7 @@ async fn enter(app: &App, headers: &HeaderMap) -> Result<Arc<Memory>, Error> {
     let mut slot = slot.lock().await;
     if let Some(open) = slot.as_mut() {
         if !open.memory.store.opens_with(&key) {
-            return Err(anyhow::Error::new(WrongKey).into());
+            return Err(wrong_key());
         }
         open.used = Instant::now();
         return Ok(open.memory.clone());
@@ -157,17 +114,30 @@ async fn enter(app: &App, headers: &HeaderMap) -> Result<Arc<Memory>, Error> {
             let model = app.embedder.as_ref().map(Embedder::name);
             Store::open(&app.accounts.store_dir(&id), &id, &key, model.as_deref())
         })
-        .await?
+        .await
+        .map_err(|why| {
+            if why.is::<WrongKey>() {
+                wrong_key()
+            } else {
+                why.into()
+            }
+        })?
     };
     let memory = Arc::new(Memory {
         store,
         embedding: AtomicBool::new(false),
+        relay: tokio::sync::Mutex::default(),
+        round: watch::Sender::default(),
     });
     *slot = Some(Open {
         memory: memory.clone(),
         used: Instant::now(),
     });
     Ok(memory)
+}
+
+fn wrong_key() -> Error {
+    Error(StatusCode::FORBIDDEN, WrongKey.to_string())
 }
 
 /// Closes stores that nobody uses, so their keys and indexes leave memory.
@@ -339,7 +309,111 @@ async fn status(
     Body(ask): Body<StatusRequest>,
 ) -> Result<Json<Status>, Error> {
     embed_waiting(&app, &memory);
-    Ok(Json(blocking(move || memory.store.status(&ask)).await?))
+    let status = blocking(move || {
+        let trouble = memory.round.borrow().trouble.clone();
+        Ok(Status {
+            link: exchange::status(&memory.store, trouble)?,
+            ..memory.store.status(&ask)?
+        })
+    });
+    Ok(Json(status.await?))
+}
+
+// --- The relay -------------------------------------------------------------
+
+/// What goes wrong with the relay is for the person to read, and not for the log.
+fn relay_trouble(why: anyhow::Error) -> Error {
+    Error(StatusCode::BAD_GATEWAY, format!("{why:#}"))
+}
+
+async fn link(Mine(memory): Mine, Body(ask): Body<LinkRequest>) -> Result<Json<Linked>, Error> {
+    let address = &ask.link.address;
+    if !(address.starts_with("https://") || address.starts_with("http://")) {
+        return Err(Error::new(StatusCode::BAD_REQUEST, "that is no address"));
+    }
+    let _turn = memory.relay.lock().await;
+    let linked = {
+        let memory = memory.clone();
+        blocking(move || exchange::link(&memory.store, &ask.link, ask.invite)).await
+    };
+    let needs_invite = !linked.map_err(relay_trouble)?;
+    memory.round.send_replace(Synced::default());
+    Ok(Json(Linked { needs_invite }))
+}
+
+async fn unlink(Mine(memory): Mine) -> Result<Json<()>, Error> {
+    let _turn = memory.relay.lock().await;
+    memory.round.send_replace(Synced::default());
+    let memory = memory.clone();
+    Ok(Json(
+        blocking(move || exchange::unlink(&memory.store)).await?,
+    ))
+}
+
+async fn passes(Mine(memory): Mine, Body(ask): Body<PassRequest>) -> Result<Json<Text>, Error> {
+    let _turn = memory.relay.lock().await;
+    let text = {
+        let memory = memory.clone();
+        blocking(move || exchange::passes(&memory.store, &ask)).await
+    };
+    Ok(Json(Text {
+        text: text.map_err(relay_trouble)?,
+    }))
+}
+
+/// Sends and fetches what is new. A first round can take minutes, so the answer
+/// comes earlier, and the round goes on.
+async fn sync(State(app): State<App>, Mine(memory): Mine) -> Result<Json<Synced>, Error> {
+    let mut round = memory.round.subscribe();
+    let start = memory.round.send_if_modified(|r| {
+        let start = !r.running;
+        if start {
+            *r = Synced {
+                running: true,
+                trouble: r.trouble.take(),
+                ..Synced::default()
+            };
+        }
+        start
+    });
+    if start {
+        let memory = memory.clone();
+        tokio::spawn(async move {
+            let _turn = memory.relay.lock().await;
+            let done = {
+                let memory = memory.clone();
+                blocking(move || exchange::run(&memory.store)).await
+            };
+            let synced = match done {
+                Ok(None) => Synced::default(),
+                Ok(Some(out)) => Synced {
+                    linked: true,
+                    sent: out.sent,
+                    received: out.received,
+                    trouble: (!out.trouble.is_empty()).then(|| out.trouble.join(". ")),
+                    ..Synced::default()
+                },
+                Err(why) => Synced {
+                    linked: true,
+                    trouble: Some(format!("{why:#}")),
+                    ..Synced::default()
+                },
+            };
+            if synced.received > 0 {
+                embed_waiting(&app, &memory);
+            }
+            memory.round.send_replace(synced);
+        });
+    }
+    let done = tokio::time::timeout(ROUND, round.wait_for(|r| !r.running)).await;
+    Ok(Json(match done {
+        Ok(Ok(round)) => round.clone(),
+        _ => Synced {
+            linked: true,
+            running: true,
+            ..Synced::default()
+        },
+    }))
 }
 
 fn router(app: App) -> Router {
@@ -349,6 +423,10 @@ fn router(app: App) -> Router {
         .route("/v1/recall", post(recall))
         .route("/v1/read", post(read))
         .route("/v1/status", post(status))
+        .route("/v1/link", post(link))
+        .route("/v1/unlink", post(unlink))
+        .route("/v1/passes", post(passes))
+        .route("/v1/sync", post(sync))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(app)
 }
@@ -362,40 +440,22 @@ pub fn serve(data: &Path, listen: SocketAddr) -> Result<()> {
         open: Mutex::default(),
     });
     let accounts = app.accounts.list()?.len();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(listen)
-            .await
-            .with_context(|| format!("listening on {listen}"))?;
-        println!("Listening on http://{}", listener.local_addr()?);
-        println!("Data: {} ({})", data.display(), plural(accounts, "account"));
-        match &app.embedder {
-            Some(e) => println!("Embeddings: {}, sent to {}", e.name(), e.place()),
-            None => println!("Embeddings: none, so recall matches words only"),
-        }
-        tokio::spawn(sweep(app.clone(), IDLE, SWEEP));
-        axum::serve(listener, router(app))
-            .with_graceful_shutdown(asked_to_stop())
-            .await?;
-        Ok(())
-    })
-}
-
-async fn asked_to_stop() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+    let ours = app.clone();
+    http::serve(
+        listen,
+        move || {
+            tokio::spawn(sweep(app.clone(), IDLE, SWEEP));
+            router(app)
+        },
+        |at| {
+            println!("Listening on http://{at}");
+            println!("Data: {} ({})", data.display(), plural(accounts, "account"));
+            match &ours.embedder {
+                Some(e) => println!("Embeddings: {}, sent to {}", e.name(), e.place()),
+                None => println!("Embeddings: none, so recall matches words only"),
             }
-            return;
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
+        },
+    )
 }
 
 #[cfg(test)]
@@ -418,7 +478,7 @@ mod tests {
         let code = app.accounts.add("ada").unwrap();
         let mut headers = HeaderMap::new();
         let bearer = format!("Bearer {}", code.token());
-        headers.insert(header::AUTHORIZATION, bearer.parse().unwrap());
+        headers.insert(axum::http::header::AUTHORIZATION, bearer.parse().unwrap());
         headers.insert(KEY_HEADER, code.key().parse().unwrap());
         let is_open = || {
             let slot = app.open.lock().unwrap().values().next().unwrap().clone();

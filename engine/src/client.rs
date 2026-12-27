@@ -1,8 +1,9 @@
 //! The connection from this device to the server, and what it keeps for that.
-use crate::code::{Code, random_hex};
+use crate::code::{self, Code, Pass, random_hex};
 use crate::paths;
 use crate::wire::{
-    Failure, KEY_HEADER, Read, Recall, SessionPart, Status, StatusRequest, Text, Upload, Uploaded,
+    Failure, KEY_HEADER, Link, LinkRequest, Linked, PassRequest, Read, Recall, SessionPart, Status,
+    StatusRequest, Synced, Text, Upload, Uploaded,
 };
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -19,6 +20,7 @@ const UPLOAD_PATIENCE: Duration = Duration::from_secs(120);
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Login {
     pub url: String,
+    /// Or a pass, which has a code inside.
     code: String,
     /// Names this device in the paths of projects that have no repository online.
     pub device: String,
@@ -29,19 +31,17 @@ fn login_path() -> PathBuf {
 }
 
 impl Login {
-    pub fn new(url: &str, code: &Code) -> Result<Login> {
-        let url = url.trim().trim_end_matches('/');
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            bail!("the server's address has to start with https:// or http://");
-        }
+    pub fn new(url: &str, code: &str) -> Result<Login> {
+        code::parse(code)?;
+        let url = address(url)?;
         // Signing in again keeps the name, or this device's projects would double.
         let device = match Login::load() {
             Ok(before) => before.device,
             Err(_) => format!("{}-{}", host_name(), random_hex::<2>()?),
         };
         Ok(Login {
-            url: url.to_string(),
-            code: code.reveal(),
+            url,
+            code: code.trim().to_string(),
             device,
         })
     }
@@ -58,18 +58,30 @@ impl Login {
         paths::write_private(&login_path(), &serde_json::to_string_pretty(self)?)
     }
 
-    /// Whether the code and all memory would cross a network unprotected.
-    pub fn is_open_to_listeners(&self) -> bool {
-        let Some(rest) = self.url.strip_prefix("http://") else {
-            return false;
-        };
-        let host = rest.split('/').next().unwrap_or(rest);
-        let local = ["localhost", "127.0.0.1", "[::1]"];
-        !local.iter().any(|l| {
-            host.strip_prefix(l)
-                .is_some_and(|port| port.is_empty() || port.starts_with(':'))
-        })
+    pub fn secrets(&self) -> Result<(Code, Option<Pass>)> {
+        code::parse(&self.code)
     }
+}
+
+pub fn address(url: &str) -> Result<String> {
+    let url = url.trim().trim_end_matches('/');
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        bail!("the address has to start with https:// or http://");
+    }
+    Ok(url.to_string())
+}
+
+/// Whether what is sent there would cross a network unprotected.
+pub fn is_open_to_listeners(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or(rest);
+    let local = ["localhost", "127.0.0.1", "[::1]"];
+    !local.iter().any(|l| {
+        host.strip_prefix(l)
+            .is_some_and(|port| port.is_empty() || port.starts_with(':'))
+    })
 }
 
 fn host_name() -> String {
@@ -109,7 +121,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(login: &Login) -> Result<Client> {
-        let code = Code::parse(&login.code)?;
+        let (code, _) = login.secrets()?;
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // The token and key must not follow a redirect to somewhere else.
@@ -169,6 +181,26 @@ impl Client {
         Ok(self.post::<Text>("/v1/read", &Read { id }, PATIENCE)?.text)
     }
 
+    /// Returns false when the relay wants an invite first.
+    pub fn link(&self, link: Link, invite: Option<String>) -> Result<bool> {
+        let ask = LinkRequest { link, invite };
+        let linked: Linked = self.post("/v1/link", &ask, UPLOAD_PATIENCE)?;
+        Ok(!linked.needs_invite)
+    }
+
+    pub fn unlink(&self) -> Result<()> {
+        self.post("/v1/unlink", &(), UPLOAD_PATIENCE)
+    }
+
+    pub fn passes(&self, ask: &PassRequest) -> Result<String> {
+        Ok(self.post::<Text>("/v1/passes", ask, UPLOAD_PATIENCE)?.text)
+    }
+
+    /// Lets the engine send to and fetch from its relay, if it has one.
+    pub fn exchange(&self) -> Result<Synced> {
+        self.post("/v1/sync", &(), PATIENCE)
+    }
+
     pub fn status(&self, ask: &StatusRequest, time: Duration) -> Result<Status> {
         self.post("/v1/status", ask, time)
     }
@@ -180,14 +212,7 @@ mod tests {
 
     #[test]
     fn plain_http_is_fine_only_on_this_machine() {
-        let open = |url: &str| {
-            Login {
-                url: url.into(),
-                code: String::new(),
-                device: String::new(),
-            }
-            .is_open_to_listeners()
-        };
+        let open = is_open_to_listeners;
         assert!(!open("https://lore.example.com"));
         assert!(!open("http://localhost:7411"));
         assert!(!open("http://127.0.0.1"));

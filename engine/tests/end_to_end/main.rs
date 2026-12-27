@@ -1,5 +1,7 @@
 //! Runs the real program: a server, and devices whose session files are laid out as
 //! the agents leave them. Only the embedder is a stand-in.
+mod relay;
+
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -143,6 +145,18 @@ struct Server {
     settings: Vec<(String, String)>,
 }
 
+/// Starts something that listens, and returns its address once it does.
+fn launch(mut command: Command) -> (Child, String) {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    let url = line.split_whitespace().last().unwrap().to_string();
+    assert!(url.starts_with("http://"), "{line}");
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+    (child, url)
+}
+
 impl Server {
     fn start(settings: &[(&str, &str)]) -> Server {
         let settings: Vec<_> = settings
@@ -167,25 +181,14 @@ impl Server {
     }
 
     fn launch(data: &Path, settings: &[(String, String)], listen: &str) -> (Child, String) {
-        let mut child = Command::new(PROGRAM)
+        let mut command = Command::new(PROGRAM);
+        command
             .arg("serve")
             .env_clear()
             .env("LORE_DATA", data)
             .env("LORE_LISTEN", listen)
-            .envs(settings.iter().cloned())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        let mut out = BufReader::new(child.stdout.take().unwrap());
-        out.read_line(&mut line).unwrap();
-        let url = line
-            .trim()
-            .strip_prefix("Listening on ")
-            .unwrap()
-            .to_string();
-        std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-        (child, url)
+            .envs(settings.iter().cloned());
+        launch(command)
     }
 
     /// Stops it like a crash would, and starts it at the same address.
@@ -260,15 +263,20 @@ impl Device {
     }
 
     fn login(&self, server: &Server, code: &str) -> (bool, String) {
+        self.run_and_type(&["login", &server.url], code)
+    }
+
+    fn run_and_type(&self, args: &[&str], line: &str) -> (bool, String) {
         let mut child = self
             .command("widgets")
-            .args(["login", &server.url])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
+        // It may end without reading it.
+        let _ = writeln!(child.stdin.take().unwrap(), "{line}");
         let out = child.wait_with_output().unwrap();
         let text = [out.stdout, out.stderr].concat();
         (out.status.success(), String::from_utf8(text).unwrap())

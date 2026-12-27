@@ -4,7 +4,9 @@
 //! token, which says who they are, and a key, which opens the account's store.
 //! The server keeps a hash of the token and nothing of the key, so its disk alone
 //! can neither sign in nor be read.
+use crate::wire::PassFor;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "lore_";
@@ -52,13 +54,57 @@ impl Code {
     pub fn token_hash(&self) -> String {
         sha256_hex(self.token().as_bytes())
     }
+
+    /// For the relay, which must not learn what opens the engine.
+    pub fn relay_token(&self) -> String {
+        self.derive("lore relay token")
+    }
+
+    /// The private key that other engines know this account by.
+    pub fn identity(&self) -> String {
+        self.derive("lore identity")
+    }
+}
+
+/// A code of its own that opens one project, for a sandbox or a shared machine.
+#[derive(Serialize, Deserialize)]
+pub struct Pass {
+    code: String,
+    pub relay: String,
+    pub opens: PassFor,
+}
+
+const PASS_PREFIX: &str = "lorepass_";
+
+impl Pass {
+    pub fn new(code: &Code, relay: &str, opens: PassFor) -> Pass {
+        Pass {
+            code: code.reveal(),
+            relay: relay.into(),
+            opens,
+        }
+    }
+
+    pub fn reveal(&self) -> Result<String> {
+        Ok(format!("{PASS_PREFIX}{}", hex(&serde_json::to_vec(self)?)))
+    }
+}
+
+/// Reads what a person signs in with: a code, or a pass with its code inside.
+pub fn parse(text: &str) -> Result<(Code, Option<Pass>)> {
+    let Some(pass) = text.trim().strip_prefix(PASS_PREFIX) else {
+        return Ok((Code::parse(text)?, None));
+    };
+    let bytes = unhex(pass).context("that pass is not complete")?;
+    let pass: Pass = serde_json::from_slice(&bytes).context("that pass is not complete")?;
+    Ok((Code::parse(&pass.code)?, Some(pass)))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
     Ok(bytes)
@@ -72,7 +118,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
@@ -98,5 +144,33 @@ mod tests {
         for bad in ["", "lore_", "lore_12", "lore_ğğ", &code.token()] {
             assert!(Code::parse(bad).is_err(), "{bad}");
         }
+        let all = [
+            code.token(),
+            code.key(),
+            code.relay_token(),
+            code.identity(),
+        ];
+        assert_eq!(
+            all.iter().collect::<std::collections::HashSet<_>>().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_pass_carries_a_code_and_what_it_opens() {
+        let code = Code::new().unwrap();
+        let opens = PassFor {
+            scope: "s".into(),
+            owner: "o".into(),
+            project: "github.com/acme/ğ".into(),
+        };
+        let text = Pass::new(&code, "https://relay", opens.clone())
+            .reveal()
+            .unwrap();
+        let (same, pass) = parse(&format!("{text}\n")).unwrap();
+        assert_eq!(same.key(), code.key());
+        assert_eq!(pass.unwrap().opens, opens);
+        assert!(parse(&code.reveal()).unwrap().1.is_none());
+        assert!(parse(&text[..text.len() - 2]).is_err());
     }
 }

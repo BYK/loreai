@@ -3,8 +3,8 @@
 The first piece of Lore's engine in Rust: one program that keeps the memory of your coding agents and lets them search
 it. It runs the same way on a laptop, in a sandbox or on your own server.
 
-It does not replace the TypeScript engine yet. Distillation, knowledge entries, entities, teams and the encrypted sync
-between engines are still missing.
+It does not replace the TypeScript engine yet. Distillation, knowledge entries, entities, reranking, teams and importing
+what the TypeScript engine has synced are still missing.
 
 ## Try it
 
@@ -29,6 +29,34 @@ devices, put a reverse proxy with HTTPS in front of the server, or use a VPN.
 command to add as a connector. While an agent is open, new lines of all session files on the device are sent every 30
 seconds, and once more when it closes.
 
+## An engine on every device
+
+Instead of one server for all devices, each device or sandbox can search its own copy. A relay passes new sessions
+between them, sealed, and cannot read any. It can run anywhere, for example on a small public server behind HTTPS.
+
+```sh
+# Where the relay lives
+lore-engine relay serve
+lore-engine relay invite        # one for each account, not for each device
+
+# On the first device, where the engine runs as above
+lore-engine link https://relay.example.com
+
+# On every other device, with the same code
+lore-engine account add me --code
+lore-engine serve
+lore-engine login http://127.0.0.1:7411
+lore-engine link https://relay.example.com
+lore-engine connect
+```
+
+**For a sandbox, make a pass and not a copy of your code.** In the project's folder, run
+`lore-engine pass add "build box"`, with `--read-only` if you like. Then do the same as on another device, with the pass
+in place of the code. It does not need `link`. The sandbox gets this project's memory and sends back what happens in this
+project, and it cannot reach any other. It has to know the project by the same `origin` remote.
+`lore-engine pass remove "build box"` makes a new key for the project, so the sandbox gets nothing new. What it has
+fetched before stays there.
+
 ## Settings of the server
 
 | Variable | Default | |
@@ -42,6 +70,8 @@ seconds, and once more when it closes.
 | `LORE_EMBED_URL` | Voyage's | For `openai`: any server with OpenAI's embeddings API, such as `http://gpu:8080/v1` |
 | `LORE_EMBED_KEY` | | For `openai`. Voyage's key is never sent there |
 | `LORE_EMBED_QUERY_PREFIX`, `LORE_EMBED_DOCUMENT_PREFIX` | | For open models that want one |
+
+The relay reads `LORE_RELAY_LISTEN` (`127.0.0.1:7412`) and `LORE_RELAY_DATA` (`~/.local/share/lore-relay`).
 
 For a setup where no text leaves your own machines, use `openai` with an open model that you host. Without an embedder,
 recall matches words only. After a change of model, everything is embedded again.
@@ -58,6 +88,17 @@ recall matches words only. After a change of model, everything is embedded again
 - **Whoever has the code has the memory.** On a device it is in `~/.local/share/lore-engine/login.json`, which only your
   user can open. If you lose every copy, the memory cannot be opened again.
 
+### The relay
+
+- **It sees** public keys, which of them read and write which project under a made-up name, and the sizes and times of
+  records. It does not see text, titles, project names, the names of passes, or any key.
+- **Every project has its own key.** Records are sealed with it in the envelope of `packages/core/src/crypto`. The key is
+  wrapped for each reader and signed for by the owner, so the relay cannot slip in one of its own.
+- **Engines do not trust it.** Records that it changed, moved, repeated or made up are left out, and `status` says so. If
+  it loses records, the engines send theirs again. If it brings back a key from before a pass was removed, sending stops.
+- **It can still hold things back**, such as the news that a pass was removed, from a device that has not heard of it yet.
+- **There is no limit** yet on how much an account may store there, and no way to delete records from it.
+
 ## How it works
 
 - `src/harness.rs` reads the session files, `src/sync.rs` sends their new lines as short passages, and `src/mcp.rs` is
@@ -66,6 +107,8 @@ recall matches words only. After a change of model, everything is embedded again
 - `src/server/search.rs` ranks by words (FTS5) and by meaning, and merges both by place.
 - `src/server/vectors.rs` holds one bit per number in memory for a first pass, and puts the best 200 in order with the
   full vectors from disk.
+- `src/server/exchange.rs` keeps the store in step with other engines, `src/crypto.rs` holds everything about keys and
+  sealing, and `src/relay.rs` is the relay.
 - `src/server/embed.rs` talks to the embedder. When it fails, passages wait and recall uses words.
 
 ## Work on it
@@ -74,4 +117,5 @@ recall matches words only. After a change of model, everything is embedded again
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-`tests/end_to_end.rs` runs the real program with several pretend devices and a stand-in for the embedder.
+`tests/end_to_end` runs the real program with several pretend devices, a stand-in for the embedder, and a relay that does
+not play fair.

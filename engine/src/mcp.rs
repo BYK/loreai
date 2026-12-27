@@ -50,6 +50,7 @@ pub fn serve() -> Result<()> {
         loop {
             // The next round tries again, and a recall says what is wrong.
             let _ = sender.send_new(None, Instant::now() + REST);
+            let _ = sender.client.exchange();
             std::thread::sleep(REST);
         }
     });

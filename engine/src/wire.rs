@@ -94,6 +94,75 @@ pub struct Status {
     pub here: usize,
     /// The latest sessions of this project: when, and the title.
     pub latest: Vec<(i64, String)>,
+    /// How it stays in step with other engines, if it does.
+    #[serde(default)]
+    pub link: Option<LinkStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LinkStatus {
+    pub address: String,
+    /// The one project of a pass.
+    pub only: Option<String>,
+    pub unsent: usize,
+    pub trouble: Option<String>,
+}
+
+/// Connects an account's engine to a relay. The secret stays in its store.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Link {
+    pub address: String,
+    pub token: String,
+    pub secret: String,
+    pub pass: Option<PassFor>,
+}
+
+/// What a pass opens. The owner's ID comes along with the pass and not from the
+/// relay, which could name somebody else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassFor {
+    pub scope: String,
+    pub owner: String,
+    pub project: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub link: Link,
+    pub invite: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Linked {
+    /// The relay does not know the account yet, so nothing was changed.
+    pub needs_invite: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Synced {
+    pub linked: bool,
+    /// It takes longer. Asking again waits for the rest.
+    pub running: bool,
+    pub sent: usize,
+    pub received: usize,
+    pub trouble: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PassRequest {
+    Add {
+        project: String,
+        name: String,
+        read_only: bool,
+    },
+    List {
+        project: String,
+    },
+    Remove {
+        project: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

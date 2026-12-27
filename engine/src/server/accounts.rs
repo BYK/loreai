@@ -40,10 +40,19 @@ impl Accounts {
 
     /// Makes an account and returns its code, which is not kept.
     pub fn add(&self, name: &str) -> Result<Code> {
+        let code = Code::new()?;
+        self.add_with(name, &code)?;
+        Ok(code)
+    }
+
+    /// Makes an account for a code that is in use elsewhere.
+    pub fn add_with(&self, name: &str, code: &Code) -> Result<()> {
         if name.is_empty() || name.chars().any(char::is_control) {
             bail!("give the account a name");
         }
-        let code = Code::new()?;
+        if self.find(&code.token_hash())?.is_some() {
+            bail!("this code has an account here already");
+        }
         let added = self.db().execute(
             "INSERT OR IGNORE INTO accounts (id, name, token, created) VALUES (?, ?, ?, ?)",
             params![
@@ -56,7 +65,7 @@ impl Accounts {
         if added == 0 {
             bail!("there already is an account named {name}");
         }
-        Ok(code)
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<(String, i64)>> {

@@ -64,6 +64,16 @@ impl Kind {
             Kind::Output => "output",
         }
     }
+
+    pub fn from_id(id: &str) -> Kind {
+        match id {
+            "user" => Kind::User,
+            "assistant" => Kind::Assistant,
+            "summary" => Kind::Summary,
+            "tool" => Kind::Tool,
+            _ => Kind::Output,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]

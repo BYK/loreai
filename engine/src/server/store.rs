@@ -10,7 +10,7 @@ use crate::harness::Kind;
 use crate::paths::private_dir;
 use crate::wire::{MAX_PASSAGE_BYTES, SessionPart, Status, StatusRequest};
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, RwLock};
@@ -18,7 +18,8 @@ use std::time::Duration;
 
 /// Add a step for every change. Rows are the only copy of some sessions, so no
 /// step may drop them.
-const STEPS: [&str; 1] = ["
+const STEPS: [&str; 2] = [
+    "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE sessions (
   id      INTEGER PRIMARY KEY,
@@ -55,7 +56,44 @@ END;
 CREATE TABLE waiting (passage INTEGER PRIMARY KEY); -- for a vector
 CREATE TABLE vectors (passage INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE signatures (passage INTEGER PRIMARY KEY, session INTEGER NOT NULL, bits BLOB NOT NULL);
-"];
+",
+    // Other engines write here too, so nobody may add to another one's session.
+    "
+CREATE TABLE sessions_new (
+  id      INTEGER PRIMARY KEY,
+  author  TEXT NOT NULL,      -- the account, or the ID of the engine it came from
+  harness TEXT NOT NULL,
+  native  TEXT NOT NULL,      -- the harness's own session ID
+  project TEXT NOT NULL,
+  root    TEXT NOT NULL,
+  cwd     TEXT NOT NULL,
+  title   TEXT,
+  started INTEGER NOT NULL,
+  updated INTEGER NOT NULL,
+  UNIQUE (author, harness, native)
+);
+INSERT INTO sessions_new SELECT * FROM sessions;
+DROP TABLE sessions;
+ALTER TABLE sessions_new RENAME TO sessions;
+CREATE INDEX sessions_project ON sessions (project, updated);
+CREATE INDEX sessions_root ON sessions (root);
+CREATE TABLE unsent (passage INTEGER PRIMARY KEY); -- to the relay
+INSERT INTO unsent SELECT id FROM passages;
+CREATE TABLE scopes (                              -- projects that the relay has
+  id      TEXT PRIMARY KEY,
+  owner   TEXT NOT NULL,
+  seen    INTEGER NOT NULL,   -- the last record we have, and its ID
+  seen_id TEXT NOT NULL,
+  damaged INTEGER NOT NULL DEFAULT 0 -- records that did not open
+);
+CREATE TABLE scope_keys (
+  scope TEXT NOT NULL REFERENCES scopes (id) ON DELETE CASCADE,
+  epoch INTEGER NOT NULL,
+  key   BLOB NOT NULL,
+  PRIMARY KEY (scope, epoch)
+);
+",
+];
 
 /// What tools print is found by its words. Only talk is worth a vector.
 const EMBEDDED_KINDS: &str = "('user', 'assistant', 'summary')";
@@ -114,12 +152,13 @@ fn connect(path: &Path, key: &str) -> Result<Connection> {
     db.pragma_update(None, "temp_store", "MEMORY")?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "synchronous", "NORMAL")?;
-    db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "cache_size", -4_000)?;
     Ok(db)
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
+    // Replacing a table that others point to is only possible without these checks.
+    db.pragma_update(None, "foreign_keys", false)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: usize = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > STEPS.len() {
@@ -130,6 +169,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
     }
     tx.pragma_update(None, "user_version", STEPS.len())?;
     tx.commit()?;
+    db.pragma_update(None, "foreign_keys", true)?;
     Ok(())
 }
 
@@ -170,64 +210,21 @@ impl Store {
         lock(&self.reader)
     }
 
-    /// Adds what is new and returns how much that was.
+    pub fn writer(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.writer)
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// Adds what is new from this account's devices, and returns how much that was.
     pub fn add(&self, parts: &[SessionPart]) -> Result<usize> {
-        let mut db = lock(&self.writer);
+        let mut db = self.writer();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut added = 0;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO passages (session, kind, at, digest, text)
-                 VALUES (?, ?, ?, ?, ?)",
-            )?;
-            let mut wait = tx.prepare_cached("INSERT INTO waiting (passage) VALUES (?)")?;
-            for part in parts {
-                let times = || part.passages.iter().map(|p| p.at).filter(|at| *at > 0);
-                let session: i64 = tx
-                    .prepare_cached(
-                        "INSERT INTO sessions
-                           (author, harness, native, project, root, cwd, title, started, updated)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(?7, ?8), ?9, ?10)
-                         ON CONFLICT (harness, native) DO UPDATE SET
-                           title = coalesce(?7, title, ?8),
-                           started = CASE WHEN started = 0 THEN ?9 WHEN ?9 = 0 THEN started
-                                          ELSE min(started, ?9) END,
-                           updated = max(updated, ?10)
-                         RETURNING id",
-                    )?
-                    .query_row(
-                        params![
-                            self.account,
-                            part.harness,
-                            part.native,
-                            part.project,
-                            part.root,
-                            part.cwd,
-                            part.title,
-                            part.opening,
-                            times().min().unwrap_or(0),
-                            times().max().unwrap_or(0),
-                        ],
-                        |r| r.get(0),
-                    )?;
-                for p in &part.passages {
-                    if p.text.len() > MAX_PASSAGE_BYTES {
-                        bail!("a passage is longer than {MAX_PASSAGE_BYTES} bytes");
-                    }
-                    let kind = p.kind.id();
-                    let new = insert.execute(params![
-                        session,
-                        kind,
-                        p.at,
-                        digest(kind, p.at, &p.text),
-                        p.text
-                    ])?;
-                    if new > 0 && is_embedded(p.kind, &p.text) {
-                        wait.execute([tx.last_insert_rowid()])?;
-                    }
-                    added += new;
-                }
-            }
+        for part in parts {
+            added += insert(&tx, &self.account, part, Sent::No)?;
         }
         tx.commit()?;
         Ok(added)
@@ -258,7 +255,7 @@ impl Store {
     }
 
     pub fn embedded(&self, vectors: &[(i64, Vector)]) -> Result<()> {
-        let mut db = lock(&self.writer);
+        let mut db = self.writer();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut done = Vec::new();
         {
@@ -289,7 +286,8 @@ impl Store {
 
     /// Gives up on a passage that the embedder refuses. Its words still work.
     pub fn skip(&self, id: i64) -> Result<()> {
-        lock(&self.writer).execute("DELETE FROM waiting WHERE passage = ?", [id])?;
+        self.writer()
+            .execute("DELETE FROM waiting WHERE passage = ?", [id])?;
         Ok(())
     }
 
@@ -350,8 +348,95 @@ impl Store {
                 |r| r.get(0),
             )?,
             latest,
+            link: None,
         })
     }
+}
+
+/// Whether the relay has these passages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    No,
+    Yes,
+}
+
+/// Adds the passages of one session that are new, and returns how many that was.
+pub fn insert(tx: &Transaction, author: &str, part: &SessionPart, sent: Sent) -> Result<usize> {
+    if let Some(long) = part.passages.iter().map(|p| p.text.len()).max()
+        && long > MAX_PASSAGE_BYTES
+    {
+        bail!("a passage is longer than {MAX_PASSAGE_BYTES} bytes");
+    }
+    let times = || part.passages.iter().map(|p| p.at).filter(|at| *at > 0);
+    let title: Option<Option<String>> = tx
+        .prepare_cached(
+            "SELECT title FROM sessions WHERE author = ? AND harness = ? AND native = ?",
+        )?
+        .query_row([author, &part.harness, &part.native], |r| r.get(0))
+        .optional()?;
+    let (session, new_title): (i64, Option<String>) = tx
+        .prepare_cached(
+            "INSERT INTO sessions
+               (author, harness, native, project, root, cwd, title, started, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(?7, ?8), ?9, ?10)
+             ON CONFLICT (author, harness, native) DO UPDATE SET
+               title = coalesce(?7, title, ?8),
+               started = CASE WHEN started = 0 THEN ?9 WHEN ?9 = 0 THEN started
+                              ELSE min(started, ?9) END,
+               updated = max(updated, ?10)
+             RETURNING id, title",
+        )?
+        .query_row(
+            params![
+                author,
+                part.harness,
+                part.native,
+                part.project,
+                part.root,
+                part.cwd,
+                part.title,
+                part.opening,
+                times().min().unwrap_or(0),
+                times().max().unwrap_or(0),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO passages (session, kind, at, digest, text)
+         VALUES (?, ?, ?, ?, ?)",
+    )?;
+    let mut wait = tx.prepare_cached("INSERT INTO waiting (passage) VALUES (?)")?;
+    let mut unsent = tx.prepare_cached("INSERT INTO unsent (passage) VALUES (?)")?;
+    let mut had = tx.prepare_cached(
+        "DELETE FROM unsent WHERE passage =
+           (SELECT id FROM passages WHERE session = ? AND digest = ?)",
+    )?;
+    let mut added = 0;
+    for p in &part.passages {
+        let kind = p.kind.id();
+        let digest = digest(kind, p.at, &p.text);
+        if insert.execute(params![session, kind, p.at, digest, p.text])? > 0 {
+            let id = tx.last_insert_rowid();
+            if is_embedded(p.kind, &p.text) {
+                wait.execute([id])?;
+            }
+            if sent == Sent::No {
+                unsent.execute([id])?;
+            }
+            added += 1;
+        } else if sent == Sent::Yes {
+            had.execute(params![session, digest])?;
+        }
+    }
+    // A new title travels with a passage, so without a new one an old one goes again.
+    if sent == Sent::No && added == 0 && title.is_some_and(|before| before != new_title) {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO unsent
+             SELECT id FROM passages WHERE session = ? ORDER BY id DESC LIMIT 1",
+        )?
+        .execute([session])?;
+    }
+    Ok(added)
 }
 
 fn is_embedded(kind: Kind, text: &str) -> bool {
@@ -484,6 +569,51 @@ pub mod tests {
         let status = store.status(&ask("p")).unwrap();
         assert_eq!((status.sessions, status.passages, status.here), (1, 4, 1));
         assert_eq!(status.latest, [(15, "Fix the build".to_string())]);
+    }
+
+    #[test]
+    fn a_store_of_an_earlier_version_keeps_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let db = connect(&tmp.path().join("memory.db"), KEY).unwrap();
+            db.execute_batch(STEPS[0]).unwrap();
+            db.pragma_update(None, "user_version", 1).unwrap();
+            db.execute_batch(
+                "INSERT INTO sessions VALUES (7, 'a', 'claude', 's1', 'p', 'r', '/p', 'T', 1, 2);
+                 INSERT INTO passages VALUES (9, 7, 'user', 2, x'00', 'an old pelican');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(tmp.path(), "a", KEY, None).unwrap();
+        let status = store.status(&ask("p")).unwrap();
+        assert_eq!((status.passages, status.here), (1, 1));
+        store
+            .add(&[part("s1", "p", &[(Kind::User, 5, "a new stork")])])
+            .unwrap();
+        assert_eq!(store.status(&ask("p")).unwrap().sessions, 1);
+        let db = store.reader();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM unsent"), 2);
+        assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        drop(db);
+        // Links between tables still hold.
+        assert!(store.writer().execute("DELETE FROM sessions", []).is_err());
+    }
+
+    #[test]
+    fn nobody_can_add_to_somebody_elses_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), "a", KEY, None).unwrap();
+        let mine = part("s1", "p", &[(Kind::User, 5, "mine")]);
+        let theirs = part("s1", "p", &[(Kind::User, 6, "theirs")]);
+        store.add(&[mine]).unwrap();
+        {
+            let mut db = store.writer();
+            let tx = db.transaction().unwrap();
+            insert(&tx, "other", &theirs, Sent::Yes).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.status(&ask("p")).unwrap().sessions, 2);
     }
 
     #[test]

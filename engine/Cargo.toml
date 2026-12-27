@@ -10,8 +10,11 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
+hmac = "0.13.0"
+hpke = { version = "0.15.3", default-features = false, features = ["alloc", "x25519", "aes"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "fallible_uint"] }
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
