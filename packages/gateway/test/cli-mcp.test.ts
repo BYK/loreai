@@ -74,6 +74,20 @@ describe("protocol", () => {
     });
   });
 
+  test("describes its arguments in a way that every model API accepts", async () => {
+    const reply = await ask("tools/list");
+    const result = reply?.result as
+      | { tools: { inputSchema: Record<string, unknown> }[] }
+      | undefined;
+    const inputSchema = result?.tools[0]?.inputSchema;
+    expect(inputSchema).toMatchObject({
+      type: "object",
+      properties: { query: { type: "string" }, id: { type: "string" } },
+    });
+    for (const keyword of ["anyOf", "oneOf", "allOf", "enum", "not"])
+      expect(inputSchema).not.toHaveProperty(keyword);
+  });
+
   test("offers nothing to an agent that has the gateway's own recall", async () => {
     expect(await ask("tools/list", {}, true)).toMatchObject({
       result: { tools: [] },

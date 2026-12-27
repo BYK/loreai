@@ -19,8 +19,9 @@ const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /** Loading blocks everything else, so the agent's opening questions go first. */
 const ENGINE_DELAY_MS = 100;
 
+// Roam shows its agents only the first 110 or so characters.
 const INSTRUCTIONS =
-  `Lore remembers the user's earlier sessions with Claude Code, Codex and Meh on this computer. ` +
+  `Search the user's earlier Claude Code, Codex and Meh sessions before you ask or investigate. ` +
   `Call \`${RECALL_TOOL_NAME}\` before asking the user something they may have told an agent before, ` +
   `when they refer to earlier work, and before you repeat an investigation.`;
 
@@ -32,11 +33,15 @@ const DESCRIPTION =
   "for what was lost when this session was compacted. Memory can be out of date, so check the " +
   "files before you rely on it for current code.";
 
+// OpenAI rejects a request with `anyOf` at the top of a tool's schema, and Roam
+// then shows no arguments at all. The engine checks the arguments anyway.
+const { anyOf: _anyOf, ...INPUT_SCHEMA } = RECALL_TOOL_INPUT_SCHEMA;
+
 const TOOL = {
   name: RECALL_TOOL_NAME,
   title: "Search earlier sessions",
   description: DESCRIPTION,
-  inputSchema: RECALL_TOOL_INPUT_SCHEMA,
+  inputSchema: INPUT_SCHEMA,
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
