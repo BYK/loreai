@@ -48,6 +48,8 @@
     "dist/index.cjs",
     "dist/index.d.cts",
     "dist/mcp.cjs",
+    "dist/mcp-engine.cjs",
+    "dist/cl100k_base.json",
     "dist/ort-wasm-simd-threaded.mjs",
     "dist/ort-wasm-simd-threaded.wasm",
     "dist/ui",

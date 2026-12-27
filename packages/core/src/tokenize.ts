@@ -14,11 +14,10 @@
  * `ai-tokenizer` for end users installing `@loreai/gateway`. Source dev pulls
  * it from `devDependencies`.
  *
- * `Tokenizer` instances are constructed lazily so the cost (~14 µs per
- * encoding init) is paid only when that encoding is actually needed. The
- * `cl100k_base` Tokenizer is constructed eagerly as the common-case default.
- * Encoding *data* (BPE rank tables) is imported eagerly at module load — that
- * memory is unavoidable in a CJS bundle.
+ * `Tokenizer` instances are constructed lazily, on the first count that needs
+ * their encoding. Encoding *data* (BPE rank tables) is imported eagerly at
+ * module load, which takes over 200 MB of memory. The bundle for `lore mcp`
+ * swaps it for a smaller file, see the gateway's `script/token-table-plugin.ts`.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Tokenizer } from "ai-tokenizer";
@@ -49,7 +48,6 @@ export const TOKEN_ESTIMATE_CACHE_VERSION =
   "ai-tokenizer@1.0.6:cl100k_base:ordinary-v2";
 
 const cache = new Map<EncodingName, Tokenizer>();
-cache.set("cl100k_base", new Tokenizer(cl100k_base_encoding));
 
 function getTokenizer(name: EncodingName): Tokenizer {
   const existing = cache.get(name);
@@ -107,5 +105,4 @@ export function estimateTokens(
  */
 export function _resetTokenizeCacheForTest(): void {
   cache.clear();
-  cache.set("cl100k_base", new Tokenizer(cl100k_base_encoding));
 }

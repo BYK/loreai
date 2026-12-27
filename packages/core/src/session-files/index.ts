@@ -260,7 +260,14 @@ export async function importSessionFiles(
   const projects = new Map<string, string>();
   for (const { cwd, project } of cursors.values())
     if (cwd && project) projects.set(cwd, project);
+  let pausedAt = Date.now();
   for (const [index, file] of changed.entries()) {
+    // Else many small files keep the program from answering, or from noticing
+    // that it should stop.
+    if (Date.now() - pausedAt > 50) {
+      await pause();
+      pausedAt = Date.now();
+    }
     if (outOfTime()) {
       result.left += changed.length - index;
       break;
@@ -289,6 +296,10 @@ export async function importSessionFiles(
     options.onProgress?.(index + 1, changed.length, result);
   }
   return result;
+}
+
+function pause(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 5));
 }
 
 function skipUntilChanged({ path, size, mtime }: SessionFile): void {
@@ -394,7 +405,7 @@ async function importFile(
       });
       if (batch.last) return "done";
       if (outOfTime()) return "left";
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await pause();
     }
   } finally {
     reader.close();

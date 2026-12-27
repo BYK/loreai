@@ -35,6 +35,11 @@ import { PLACEHOLDER_DEBUG_ID, injectDebugId } from "./debug-id";
 import { findOrtWebDir } from "./ort-web-plugin";
 import { ortNpmDualPlugin } from "./ort-npm-plugin";
 import { jsoncParserEsmPlugin } from "./jsonc-parser-plugin";
+import {
+  TOKEN_TABLE_FILE,
+  tokenTablePlugin,
+  writeTokenTable,
+} from "./token-table-plugin";
 import { describeUiAssets, stageUiAssets } from "./ui-assets";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -137,8 +142,8 @@ await esbuild.build({
 // MCP server — dist/mcp.cjs
 // ---------------------------------------------------------------------------
 // Agents start `lore mcp` with every session and do not wait for it. It answers
-// their first questions from this small file, and then loads index.cjs. Only the
-// parts of @loreai/core that it names are included.
+// their first questions from this small file, and then loads the engine. Only
+// the parts of @loreai/core that it names are included.
 
 const coreSource = join(repoRoot, "packages", "core", "src");
 
@@ -173,6 +178,30 @@ await esbuild.build({
   ],
   define: { LORE_CLI_VERSION: JSON.stringify(cliVersion) },
 });
+
+// The engine could be a part of index.cjs, but that takes over 300 MB in every
+// one of these processes.
+await esbuild.build({
+  entryPoints: [join(packageDir, "src/cli/mcp-engine.ts")],
+  bundle: true,
+  format: "cjs",
+  target: "node22",
+  platform: "node",
+  conditions: ["node"],
+  external,
+  outfile: join(distDir, "mcp-engine.cjs"),
+  minify: true,
+  logLevel: "info",
+  legalComments: "none",
+  plugins: [jsoncParserEsmPlugin(packageDir), tokenTablePlugin()],
+  inject: [importMetaUrlShim],
+  define: {
+    "import.meta.url": "import_meta_url",
+    LORE_CLI_VERSION: JSON.stringify(cliVersion),
+  },
+});
+
+writeTokenTable(join(repoRoot, "packages", "core"), distDir);
 
 // ---------------------------------------------------------------------------
 // Bun ESM bundle — for @loreai/opencode plugin running under Bun
@@ -483,7 +512,7 @@ const binScript = `#!/usr/bin/env node
 }
 if (process.argv[2] === "mcp" && process.argv.length === 3) {
   require("./mcp.cjs")
-    .serveMcp(async () => require("./index.cjs").startRecallEngine())
+    .serveMcp(async () => require("./mcp-engine.cjs").startRecallEngine())
     .finally(() => process.exit());
 } else require("./index.cjs").runCli().catch((e) => {
   if (e) console.error(e);
@@ -591,6 +620,8 @@ console.log(`  dist/embedding-worker.js  — embedding worker ESM (Bun)`);
 console.log(`  dist/vector-worker.cjs    — vector-search worker CJS (Node.js)`);
 console.log(`  dist/vector-worker.js     — vector-search worker ESM (Bun)`);
 console.log(`  dist/ort-wasm-simd-threaded.{mjs,wasm} — ONNX WASM runtime`);
-console.log(`  dist/mcp.cjs              — MCP server (loads index.cjs)`);
+console.log(`  dist/mcp.cjs              — MCP server (loads mcp-engine.cjs)`);
+console.log(`  dist/mcp-engine.cjs       — recall for the MCP server`);
+console.log(`  dist/${TOKEN_TABLE_FILE}     — its token table`);
 console.log(`  dist/bin.cjs              — CLI wrapper`);
 console.log(`  dist/index.d.cts          — type declarations`);

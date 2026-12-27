@@ -4,7 +4,7 @@
  * The library (coder/ai-tokenizer) is a real BPE encoder, so we test:
  *  - empty input returns 0 (boundary guard)
  *  - encoding selection per provider/model
- *  - lazy construction: cl100k_base eager, others lazy
+ *  - lazy construction
  *  - basic accuracy spot-checks against known BPE counts
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";

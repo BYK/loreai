@@ -283,6 +283,15 @@ describe("importing", () => {
     );
   });
 
+  test("can be stopped while it reads many small files", async () => {
+    for (let i = 0; i < 1000; i++)
+      write(claudeFile(`many${i}`), [claude(`many${i}`, "user", "word")]);
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 1);
+    const { left } = await importAll({ signal: stop.signal });
+    expect(left).toBeGreaterThan(0);
+  });
+
   test("leaves out subagents and Lore's own recalls", async () => {
     write(codexFile("x2"), [
       codex("session_meta", {
