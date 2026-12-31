@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 const CANDIDATES: usize = 300;
+/// How many matches a word search scores. Each costs about half a microsecond, and
+/// a word that most passages have says little about any of them.
+const MATCHES: usize = 30_000;
 /// How many passages the signatures hand to the full vectors, and how many of
 /// those take part.
 const BY_SIGNATURE: usize = 200;
@@ -126,13 +129,66 @@ fn hit(r: &rusqlite::Row) -> rusqlite::Result<Hit> {
     })
 }
 
-/// Passages that share words with the query, best first.
-fn by_words(db: &Connection, recall: &Recall, terms: &[String]) -> Result<Vec<Hit>> {
-    if terms.is_empty() {
+/// The words that match anything, rarest first, and how many of them stay within
+/// `most` matches together. That is at least one.
+fn by_rarity<'a>(
+    db: &Connection,
+    terms: &'a [String],
+    most: usize,
+) -> Result<(Vec<&'a str>, usize)> {
+    let mut count = db.prepare_cached(
+        "SELECT count(*) FROM (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? LIMIT ?)",
+    )?;
+    let mut count = |term: &str, limit: i64| -> rusqlite::Result<usize> {
+        count.query_row(params![quoted(term), limit], |r| r.get(0))
+    };
+    let mut counts = Vec::new();
+    for term in terms {
+        counts.push((count(term, most as i64 + 1)?, term.as_str()));
+    }
+    counts.retain(|(n, _)| *n > 0);
+    if counts.iter().all(|(n, _)| *n > most) {
+        for (n, term) in &mut counts {
+            *n = count(term, -1)?;
+        }
+    }
+    counts.sort_by_key(|(n, _)| *n);
+    let mut sum = 0;
+    let fits = counts.iter().take_while(|(n, _)| {
+        sum += n;
+        sum <= most
+    });
+    let fits = fits.count().max(1).min(counts.len());
+    Ok((counts.into_iter().map(|(_, term)| term).collect(), fits))
+}
+
+fn quoted(term: &str) -> String {
+    format!("\"{term}\"")
+}
+
+/// Passages that share words with the query, best first. The most common words only
+/// count for passages that also have a rarer one, unless that leaves too few.
+fn by_words(db: &Connection, recall: &Recall, terms: &[String], most: usize) -> Result<Vec<Hit>> {
+    let (words, fits) = by_rarity(db, terms, most)?;
+    let hits = matching(db, recall, &words[..fits], terms)?;
+    if hits.len() >= recall.limit || fits == words.len() {
+        return Ok(hits);
+    }
+    matching(db, recall, &words, terms)
+}
+
+/// Passages with any of `words`, weighed by how many of `terms` they have.
+fn matching(
+    db: &Connection,
+    recall: &Recall,
+    words: &[&str],
+    terms: &[String],
+) -> Result<Vec<Hit>> {
+    if words.is_empty() {
         return Ok(Vec::new());
     }
     let (filter, args) = scope(recall);
-    let words: Vec<String> = terms.iter().map(|t| format!("\"{t}\"")).collect();
+    let words: Vec<String> = words.iter().map(|w| quoted(w)).collect();
     // Common words match most passages, so the first step stays in small indexes
     // and only the best ones are read in full. The plus keeps SQLite from looking
     // every passage up once per session.
@@ -178,7 +234,7 @@ fn candidates(
     recall: &Recall,
     meaning: Option<&Vector>,
 ) -> Result<Vec<Hit>> {
-    let mut hits = by_words(db, recall, &terms(&recall.query))?;
+    let mut hits = by_words(db, recall, &terms(&recall.query), MATCHES)?;
     for (place, hit) in hits.iter_mut().enumerate() {
         hit.score = 1.0 / (RANK_OFFSET + place as f64);
     }
@@ -484,7 +540,9 @@ pub fn read(db: &Connection, id: i64) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store::tests::part;
     use super::*;
+    use crate::harness::Kind;
 
     #[test]
     fn terms_drop_filler_but_never_everything() {
@@ -494,6 +552,40 @@ mod tests {
         );
         assert_eq!(terms("what is it"), ["what", "is", "it"]);
         assert!(terms("  ?! ").is_empty());
+    }
+
+    #[test]
+    fn common_words_only_count_next_to_rarer_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), "a", &"0".repeat(64), None).unwrap();
+        let texts: Vec<String> = (0..20)
+            .map(|i| format!("the build number {i} is done"))
+            .chain(["a walrus broke it", "a walrus broke the build"].map(String::from))
+            .collect();
+        let passages: Vec<_> = texts.iter().map(|t| (Kind::User, 5, t.as_str())).collect();
+        store.add(&[part("s1", "p", &passages)]).unwrap();
+        let db = store.reader();
+        let find = |query: &str, limit: usize, most: usize| -> Vec<String> {
+            let recall = Recall {
+                query: query.into(),
+                scope: Scope::Project,
+                project: "p".into(),
+                root: String::new(),
+                session: None,
+                folder: None,
+                limit,
+            };
+            let hits = by_words(&db, &recall, &terms(query), most).unwrap();
+            hits.into_iter().map(|h| h.text).collect()
+        };
+        let walrus = ["a walrus broke the build", "a walrus broke it"];
+        assert_eq!(find("build walrus", 2, 1000).len(), 22, "all fits");
+        assert_eq!(find("build walrus nowhere", 2, 10), walrus);
+        assert_eq!(find("build walrus", 6, 10).len(), 22, "two are too few");
+        assert_eq!(find("build", 6, 10).len(), 21, "nothing rarer");
+        assert_eq!(find("number build", 6, 10).len(), 20, "the rarer of two");
+        assert!(find("nowhere", 6, 10).is_empty());
+        assert!(find("?!", 6, 10).is_empty());
     }
 
     #[test]
