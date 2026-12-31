@@ -57,6 +57,7 @@ With a server on each device
                                     project and to nothing else
   lore-engine pass list
   lore-engine pass remove <name>    Keep what is new from it
+              [--unknown]           ... or from all that this engine does not know
 
 The relay
   lore-engine relay serve           Start it
@@ -110,6 +111,7 @@ fn run(args: &[String]) -> Result<()> {
         ["recall", ..] | ["sync"] => &["--all"],
         ["account", "add", _] => &["--code"],
         ["pass", "add", _] => &["--read-only"],
+        ["pass", "remove"] => &["--unknown"],
         _ => &["--help", "--version"],
     };
     if flags.contains(&"--help") {
@@ -182,7 +184,7 @@ fn run(args: &[String]) -> Result<()> {
             Client::new(&Login::load()?)?.unlink()?;
             println!("This engine is on its own now. It keeps what it has, and so does the relay.");
         }
-        ["pass", ask @ ..] => pass(ask, has("--read-only"))?,
+        ["pass", ask @ ..] => pass(ask, has("--read-only"), has("--unknown"))?,
         ["recall", query @ ..] if !query.is_empty() => {
             let device = Device::load()?;
             device.sync()?;
@@ -468,7 +470,7 @@ fn link(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn pass(ask: &[&str], read_only: bool) -> Result<()> {
+fn pass(ask: &[&str], read_only: bool, unknown: bool) -> Result<()> {
     let device = Device::load()?;
     let project = device.project.key.clone();
     match ask {
@@ -501,13 +503,21 @@ fn pass(ask: &[&str], read_only: bool) -> Result<()> {
         }
         ["remove", name] => {
             let name = name.to_string();
-            device.client.passes(&PassRequest::Remove {
+            let more = device.client.passes(&PassRequest::Remove {
                 project,
-                name: name.clone(),
+                name: Some(name.clone()),
             })?;
             println!(
                 "Removed {name}. It gets nothing new. What it has already fetched stays there."
             );
+            print!("{more}");
+        }
+        ["remove"] if unknown => {
+            let ask = PassRequest::Remove {
+                project,
+                name: None,
+            };
+            print!("{}", device.client.passes(&ask)?);
         }
         _ => bail!("cannot do that. Run `lore-engine --help`"),
     }

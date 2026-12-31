@@ -579,7 +579,35 @@ fn a_relay_cannot_plant_a_key_or_bring_an_old_one_back() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    laptop.device.run("widgets", &["pass", "remove", "box"]);
+    let keep = Own::other(&laptop.pass("widgets", "keep", &[]));
+    // The relay adds a reader of its own, in the hope of getting the next key.
+    let stranger = derive(&sandbox.code_only(), "whoever");
+    db.execute(
+        "INSERT INTO members (id, token, parent, created) VALUES (?1, ?1, ?1, 0)",
+        [&stranger],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO readers SELECT scope, ?, role, name, created FROM readers WHERE member = ?",
+        [&stranger, &before[0].0],
+    )
+    .unwrap();
+    let list = laptop.device.run("widgets", &["pass", "list"]);
+    assert!(list.contains("not known to this engine"), "{list}");
+    let old_name: String = db
+        .query_row(
+            "SELECT name FROM readers WHERE member = ?",
+            [&before[0].0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let out = laptop.device.run("widgets", &["pass", "remove", "box"]);
+    assert!(out.contains("does not know: 1"), "{out}");
+    let given = |epoch: i64| -> i64 {
+        let sql = "SELECT count(*) FROM keys WHERE epoch = ?";
+        db.query_row(sql, [epoch], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(given(1), 2, "the owner and the pass that stays");
     laptop.says("widgets", "c3", "After the change");
     let records = relay.count("records");
     let (member, token, parent) = &before[0];
@@ -589,8 +617,8 @@ fn a_relay_cannot_plant_a_key_or_bring_an_old_one_back() {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO readers (scope, member, role, name, created) VALUES (?, ?, 'write', '', 0)",
-        params![old[0].0, member],
+        "INSERT INTO readers (scope, member, role, name, created) VALUES (?, ?, 'write', ?, 0)",
+        params![old[0].0, member, old_name],
     )
     .unwrap();
     db.execute("UPDATE scopes SET epoch = 0", []).unwrap();
@@ -598,6 +626,14 @@ fn a_relay_cannot_plant_a_key_or_bring_an_old_one_back() {
     let status = laptop.device.run("widgets", &["status"]);
     assert!(status.contains("went back to a key"), "{status}");
     assert_eq!(relay.count("records"), records);
+    // The way out of that leaves the pass behind that had come back with its old name.
+    laptop
+        .device
+        .run("widgets", &["pass", "remove", "--unknown"]);
+    assert_eq!(given(2), 2);
+    laptop.device.run("widgets", &["sync"]);
+    let out = keep.finds("widgets", "stork");
+    assert!(out.contains("stork stays here"), "{out}");
 
     // Even when the relay claims to know nothing of the project any more.
     db.execute_batch(
@@ -608,7 +644,7 @@ fn a_relay_cannot_plant_a_key_or_bring_an_old_one_back() {
     let epoch: i64 = db
         .query_row("SELECT epoch FROM scopes", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(epoch, 1, "it starts again with the newest key");
+    assert_eq!(epoch, 2, "it starts again with the newest key");
     let desktop = laptop.next(&relay);
     for words in ["pelican", "stork", "before"] {
         let out = desktop.finds("widgets", words);

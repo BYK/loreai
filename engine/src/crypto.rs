@@ -4,9 +4,8 @@
 //! each engine that may read the project. Sealing is byte for byte the envelope of
 //! `packages/core/src/crypto/envelope.ts`, so both engines can open the same records.
 //!
-//! Wrapping differs in one way. There, a key is only encrypted *to* its reader, so
-//! whoever stores it could hand out a key of their own and read all that is sealed
-//! with it. Here a wrapped key also proves who wrapped it, and for which project.
+//! A key is wrapped by its owner with HPKE in auth mode, for one reader, one project
+//! and one epoch.
 use crate::code::{hex, random, unhex};
 use anyhow::{Context, Result, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -26,7 +25,7 @@ const XCHACHA: u8 = 1;
 /// Magic, scheme and epoch.
 const META: usize = 7;
 const NONCE: usize = 24;
-/// 1 is the TypeScript engine's, without proof of who wrapped the key.
+/// 1 is taken by `packages/core/src/crypto/keys.ts`.
 const WRAPPED_BY_SENDER: u8 = 2;
 const ENCAPPED: usize = 32;
 
@@ -156,17 +155,27 @@ impl Identity {
             .map_err(|_| anyhow::anyhow!("a key has the wrong size"))
     }
 
-    /// Hides the name of a pass from whoever stores it.
-    pub fn seal_name(&self, member: &str, name: &str) -> Result<String> {
-        let place = context(&[b"name", member.as_bytes()]);
+    /// Hides the name of a pass from whoever stores it. That it opens also proves that
+    /// the owner still meant this reader to have the key of this epoch.
+    pub fn seal_name(&self, scope: &str, epoch: u32, member: &str, name: &str) -> Result<String> {
+        let place = naming(scope, epoch, member);
         Ok(hex(&seal(&self.names, 0, &place, name.as_bytes())?))
     }
 
-    pub fn open_name(&self, member: &str, sealed: &str) -> Result<String> {
+    pub fn open_name(&self, scope: &str, epoch: u32, member: &str, sealed: &str) -> Result<String> {
         let sealed = unhex(sealed).context("this is not a sealed name")?;
-        let place = context(&[b"name", member.as_bytes()]);
+        let place = naming(scope, epoch, member);
         Ok(String::from_utf8(open(&self.names, &place, &sealed)?)?)
     }
+}
+
+fn naming(scope: &str, epoch: u32, member: &str) -> Vec<u8> {
+    context(&[
+        b"name",
+        scope.as_bytes(),
+        &epoch.to_be_bytes(),
+        member.as_bytes(),
+    ])
 }
 
 fn wrapping(scope: &str, epoch: u32) -> Vec<u8> {
@@ -267,7 +276,7 @@ mod tests {
             &[],
         );
         assert_eq!(opened.unwrap(), key);
-        // Which does not say who made it, so it is not taken from a relay.
+        // Engines do not exchange this version among themselves.
         assert!(me.unwrap(&me.id, "scope-1", 0, wrapped).is_err());
     }
 
@@ -314,9 +323,11 @@ mod tests {
         assert_ne!(a.scope_of(project), b.scope_of(project));
         assert_ne!(a.scope_of(project), a.scope_of("github.com/acme/gadgets"));
         assert_eq!(a.scope_of(project).len(), 32);
-        let sealed = a.seal_name(&b.id, "build box").unwrap();
-        assert_eq!(a.open_name(&b.id, &sealed).unwrap(), "build box");
-        assert!(a.open_name(&a.id, &sealed).is_err());
-        assert!(b.open_name(&b.id, &sealed).is_err());
+        let sealed = a.seal_name("s", 1, &b.id, "build box").unwrap();
+        assert_eq!(a.open_name("s", 1, &b.id, &sealed).unwrap(), "build box");
+        assert!(a.open_name("s", 2, &b.id, &sealed).is_err());
+        assert!(a.open_name("t", 1, &b.id, &sealed).is_err());
+        assert!(a.open_name("s", 1, &a.id, &sealed).is_err());
+        assert!(b.open_name("s", 1, &b.id, &sealed).is_err());
     }
 }

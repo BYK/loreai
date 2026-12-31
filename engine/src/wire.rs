@@ -159,9 +159,10 @@ pub enum PassRequest {
     List {
         project: String,
     },
+    /// Always takes those along that the engine does not know.
     Remove {
         project: String,
-        name: String,
+        name: Option<String>,
     },
 }
 

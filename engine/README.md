@@ -93,9 +93,10 @@ recall matches words only. After a change of model, everything is embedded again
 - **It sees** public keys, which of them read and write which project under a made-up name, and the sizes and times of
   records. It does not see text, titles, project names, the names of passes, or any key.
 - **Every project has its own key.** Records are sealed with it in the envelope of `packages/core/src/crypto`. The key is
-  wrapped for each reader and signed for by the owner, so the relay cannot slip in one of its own.
+  wrapped by the owner for each reader.
 - **Engines do not trust it.** Records that it changed, moved, repeated or made up are left out, and `status` says so. If
-  it loses records, the engines send theirs again. If it brings back a key from before a pass was removed, sending stops.
+  it loses records, the engines send theirs again. If it brings back a key from before a pass was removed, sending stops. A new key only goes to passes that the owner
+  made.
 - **It can still hold things back**, such as the news that a pass was removed, from a device that has not heard of it yet.
 - **There is no limit** yet on how much an account may store there, and no way to delete records from it.
 

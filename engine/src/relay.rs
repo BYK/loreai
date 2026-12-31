@@ -110,13 +110,20 @@ pub struct Pass {
     pub created: i64,
 }
 
-/// Takes a pass back. Whoever is left gets a new key in the same step.
+/// Takes passes back. Whoever is left gets a new key in the same step.
 #[derive(Serialize, Deserialize)]
 pub struct Withdraw {
-    pub member: String,
+    pub members: Vec<String>,
     pub epoch: u32,
-    /// By reader. Exactly those who are left.
-    pub keys: Vec<(String, String)>,
+    /// Exactly those who are left.
+    pub left: Vec<Renewed>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Renewed {
+    pub member: String,
+    pub key: String,
+    pub name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -479,22 +486,31 @@ impl Relay {
     }
 
     fn withdraw(&self, owner: &str, scope: &str, ask: &Withdraw) -> Result<()> {
-        check(ask.member != owner && ask.keys.iter().all(|(_, key)| is_wrapped(key)))?;
+        check(
+            !ask.members.is_empty()
+                && !ask.members.iter().any(|m| m == owner)
+                && ask
+                    .left
+                    .iter()
+                    .all(|l| is_wrapped(&l.key) && l.name.len() <= MAX_NAME),
+        )?;
         self.change(|tx| {
             let epoch = owned(tx, scope, owner)?;
-            let gone = tx.execute(
-                "DELETE FROM readers WHERE scope = ? AND member = ?",
-                [scope, &ask.member],
-            )?;
-            if gone == 0 {
-                return Err(no(StatusCode::NOT_FOUND, "there is no such pass"));
+            for member in &ask.members {
+                let gone = tx.execute(
+                    "DELETE FROM readers WHERE scope = ? AND member = ?",
+                    [scope, member],
+                )?;
+                if gone == 0 {
+                    return Err(no(StatusCode::NOT_FOUND, "there is no such pass"));
+                }
+                tx.execute("DELETE FROM members WHERE id = ?", [member])?;
             }
-            tx.execute("DELETE FROM members WHERE id = ?", [&ask.member])?;
             let mut left: Vec<String> = tx
                 .prepare_cached("SELECT member FROM readers WHERE scope = ?")?
                 .query_map([scope], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let mut given: Vec<&String> = ask.keys.iter().map(|(member, _)| member).collect();
+            let mut given: Vec<&String> = ask.left.iter().map(|l| &l.member).collect();
             left.sort();
             given.sort();
             if ask.epoch <= epoch || !left.iter().eq(given) {
@@ -504,8 +520,12 @@ impl Relay {
                 "UPDATE scopes SET epoch = ? WHERE id = ?",
                 params![ask.epoch, scope],
             )?;
-            for (member, key) in &ask.keys {
-                add_key(tx, scope, member, ask.epoch, key)?;
+            for l in &ask.left {
+                add_key(tx, scope, &l.member, ask.epoch, &l.key)?;
+                tx.execute(
+                    "UPDATE readers SET name = ? WHERE scope = ? AND member = ?",
+                    [&l.name, scope, &l.member],
+                )?;
             }
             Ok(())
         })

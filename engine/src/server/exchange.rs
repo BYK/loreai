@@ -9,7 +9,8 @@ use crate::code::{Code, Pass, random, random_hex, unhex};
 use crate::crypto::{self, Identity, Key};
 use crate::harness::Kind;
 use crate::relay::{
-    Added, After, Join, MAX_RECORD, NewPass, NewScope, Role, Shared, Withdraw, Wrapped, records,
+    Added, After, Join, MAX_RECORD, NewPass, NewScope, Renewed, Role, Shared, Withdraw, Wrapped,
+    records,
 };
 use crate::text::{date, plural};
 use crate::wire::{Failure, Link, LinkStatus, PassFor, PassRequest, Passage, SessionPart};
@@ -382,7 +383,7 @@ impl Peer<'_> {
         {
             return Err(Distrust(
                 "the relay went back to a key from before a pass was removed, so nothing is \
-                 sent. Remove that pass again. If the relay was set up anew, unlink and link"
+                 sent. In that project, run `lore-engine pass remove --unknown`"
                     .into(),
             )
             .into());
@@ -674,15 +675,16 @@ impl Peer<'_> {
         self.start(project)
     }
 
-    fn passes(&self, shared: &Shared) -> Result<Vec<(String, crate::relay::Pass)>> {
-        let path = format!("scopes/{}/passes", shared.scope);
-        let passes: Vec<crate::relay::Pass> = self.remote.get(&path)?;
+    /// The passes at the relay. Those without a name are not known to be the owner's:
+    /// the relay could list anyone, or somebody whose pass was removed.
+    fn passes(&self, shared: &Shared) -> Result<Vec<(Option<String>, crate::relay::Pass)>> {
+        let scope = &shared.scope;
+        let newest = self.keys(scope)?.into_keys().max().unwrap_or(0);
+        let epoch = newest.max(shared.epoch);
+        let passes: Vec<crate::relay::Pass> = self.remote.get(&format!("scopes/{scope}/passes"))?;
         Ok(passes
             .into_iter()
-            .map(|p| {
-                let name = self.me.open_name(&p.member, &p.name);
-                (name.unwrap_or_else(|_| "(unreadable)".into()), p)
-            })
+            .map(|p| (self.me.open_name(scope, epoch, &p.member, &p.name).ok(), p))
             .collect())
     }
 
@@ -691,7 +693,11 @@ impl Peer<'_> {
             bail!("give the pass a short name");
         }
         let shared = self.mine(project)?;
-        if self.passes(&shared)?.iter().any(|(n, _)| n == name) {
+        if self
+            .passes(&shared)?
+            .iter()
+            .any(|(n, _)| n.as_deref() == Some(name))
+        {
             bail!("there already is a pass named {name}");
         }
         let code = Code::new()?;
@@ -713,7 +719,9 @@ impl Peer<'_> {
         self.remote.post::<()>(
             &path,
             &NewPass {
-                name: self.me.seal_name(&member, name)?,
+                name: self
+                    .me
+                    .seal_name(&shared.scope, shared.epoch, &member, name)?,
                 member,
                 token_hash: crate::code::sha256_hex(link.token.as_bytes()),
                 role,
@@ -728,7 +736,7 @@ impl Peer<'_> {
         Pass::new(&code, &link.address, opens).reveal()
     }
 
-    fn remove_pass(&self, project: &str, name: &str) -> Result<()> {
+    fn remove_pass(&self, project: &str, name: Option<&str>) -> Result<String> {
         // Straight from the relay, since `learn` stops where a pass came back.
         let scope = self.me.scope_of(project);
         let all: Vec<Shared> = self.remote.get("scopes")?;
@@ -737,25 +745,43 @@ impl Peer<'_> {
             .find(|s| s.scope == scope && self.pass.is_none() && self.expects(s))
             .context("this project has no passes")?;
         let passes = self.passes(&shared)?;
-        let Some((_, gone)) = passes.iter().find(|(n, _)| n == name) else {
-            bail!("this project has no pass named {name}");
-        };
+        let unknown = passes.iter().filter(|(n, _)| n.is_none()).count();
+        match name {
+            Some(name) if !passes.iter().any(|(n, _)| n.as_deref() == Some(name)) => {
+                bail!("this project has no pass named {name}");
+            }
+            None if unknown == 0 => bail!("this engine knows all passes of this project"),
+            _ => {}
+        }
         let newest = self.keys(&scope)?.into_keys().max().unwrap_or(0);
         let epoch = newest.max(shared.epoch) + 1;
         let key: Key = random()?;
-        let left = passes.iter().map(|(_, p)| &p.member);
-        let mut keys = Vec::new();
-        for reader in left.filter(|m| **m != gone.member).chain([&self.me.id]) {
-            keys.push((reader.clone(), self.me.wrap(reader, &scope, epoch, &key)?));
+        let mut ask = Withdraw {
+            members: Vec::new(),
+            epoch,
+            left: vec![Renewed {
+                key: self.me.wrap(&self.me.id, &scope, epoch, &key)?,
+                member: self.me.id.clone(),
+                name: String::new(),
+            }],
+        };
+        for (known, pass) in passes {
+            match known {
+                Some(known) if Some(known.as_str()) != name => ask.left.push(Renewed {
+                    key: self.me.wrap(&pass.member, &scope, epoch, &key)?,
+                    name: self.me.seal_name(&scope, epoch, &pass.member, &known)?,
+                    member: pass.member,
+                }),
+                // Nobody unknown gets the new key, whatever else was asked for.
+                _ => ask.members.push(pass.member),
+            }
         }
-        self.remote.post::<()>(
-            &format!("scopes/{scope}/withdraw"),
-            &Withdraw {
-                member: gone.member.clone(),
-                epoch,
-                keys,
-            },
-        )
+        self.remote
+            .post::<()>(&format!("scopes/{scope}/withdraw"), &ask)?;
+        Ok(match unknown {
+            0 => String::new(),
+            n => format!("Passes removed that this engine does not know: {n}.\n"),
+        })
     }
 }
 
@@ -780,13 +806,12 @@ pub fn passes(store: &Store, ask: &PassRequest) -> Result<String> {
                     Role::Read => "reads",
                     _ => "reads and writes",
                 };
+                let name = name.as_deref().unwrap_or("not known to this engine");
                 out += &format!("{}  {name} ({what})\n", date(p.created));
             }
             Ok(out)
         }
-        PassRequest::Remove { project, name } => peer
-            .remove_pass(project, name.trim())
-            .map(|()| String::new()),
+        PassRequest::Remove { project, name } => peer.remove_pass(project, name.as_deref()),
     };
     for _ in 1..TRIES {
         match once() {
