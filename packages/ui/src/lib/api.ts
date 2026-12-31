@@ -826,7 +826,6 @@ export function createApiClient(options: ApiClientOptions = {}) {
       teamId: string,
       input: {
         role: "editor" | "viewer";
-        email?: string;
         offline?: boolean;
       },
       signal?: AbortSignal,

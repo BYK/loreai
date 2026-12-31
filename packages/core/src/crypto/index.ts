@@ -58,9 +58,11 @@ export {
   type Keypair,
   unwrapDek,
   unwrapDekAuthenticated,
+  unwrapTeamKeys,
   unwrapWithKek,
   type WrapContext,
   wrapDekAuthenticated,
   wrapDekForMember,
+  wrapTeamKeys,
   wrapWithKek,
 } from "./keys";

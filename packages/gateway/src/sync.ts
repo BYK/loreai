@@ -29,12 +29,13 @@ import {
   setKV,
   log,
   keystore,
+  teamKeys,
   crypto,
-  db,
   reinstallSyncCapture,
   convergeProjectsByRemote,
 } from "@loreai/core";
 import { getAuthedClient, getCurrentUser } from "./supabase";
+import { reconcileTeamKeys } from "./team-keys";
 import type { GatewayConfig } from "./config";
 
 const PAGE = 200;
@@ -177,12 +178,23 @@ function isUniqueConstraintError(e: unknown): boolean {
 /** Thrown when a pulled row is ciphertext but no DEK is available (locked/off). */
 class EncryptedContentUnavailable extends Error {}
 
+/** Same, but only for one team's row, which must not hold up the rest of the table. */
+class TeamKeyMissing extends EncryptedContentUnavailable {
+  constructor(
+    readonly scopeId: string,
+    readonly keyEpoch: number,
+  ) {
+    super(`no key for epoch ${keyEpoch} of team ${scopeId}`);
+  }
+}
+
 type EncMode = "off" | "locked" | "on";
 // Multi-epoch (E-4c-3): a scope has one DEK PER rotation epoch. `deks` holds every epoch this
 // device can decrypt; `currentEpoch` is the highest — what new content seals at.
 type EncCtx = {
   scope: string;
-  /** Null when no key here may be used to seal, only to open (personal scope). */
+  team: boolean;
+  /** Null when no key here may be used to seal, only to open. */
   currentEpoch: number | null;
   deks: Map<number, Uint8Array>;
 } | null;
@@ -220,26 +232,21 @@ export function makeEncryptionResolver() {
         // Personal: seal only under a key this account made itself. Never minted here;
         // ensurePersonalScopeKey does that, together with the server.
         const keys = await keystore.loadPersonalScopeKeys(me);
-        result = { scope, currentEpoch: keys.sealingEpoch, deks: keys.deks };
+        result = {
+          scope,
+          team: false,
+          currentEpoch: keys.sealingEpoch,
+          deks: keys.deks,
+        };
       } else if (me) {
-        // Pre-resolve EVERY epoch's DEK once (few epochs; keystore-cached). Keeps encrypt/decrypt
-        // SYNC. A TEAM scope MUST use the existing wrap (mint:false) — minting a fresh team DEK
-        // would diverge from the real key. A team scope with no wrap yet → ScopeKeyUnavailable →
-        // null → defer.
-        // Enumerate epochs for OUR wrap (keyed by our uid `me`), not by the scope — a team
-        // member's wraps live under member_user_id = me, so scopeKeyEpochs(scope) alone returns
-        // [] and would collapse `deks` to only epoch 0, breaking decrypt of rotated-team content
-        // (epoch >= 1) this device DOES hold a wrap for (E-4c-3 rotation; F2 consumer).
-        const epochs = keystore.scopeKeyEpochs(scope, me);
-        const currentEpoch = epochs.length ? epochs[epochs.length - 1] : 0;
-        const deks = new Map<number, Uint8Array>();
-        for (const e of epochs.length ? epochs : [currentEpoch]) {
-          deks.set(
-            e,
-            await keystore.getScopeKey(scope, me, { epoch: e, mint: false }),
-          );
-        }
-        result = { scope, currentEpoch, deks };
+        // Team: only keys that this account or a confirmed teammate made (core team-keys.ts).
+        const keys = await teamKeys.loadTeamKeys(scope, me);
+        result = {
+          scope,
+          team: true,
+          currentEpoch: keys.sealingEpoch,
+          deks: keys.deks,
+        };
       }
     } catch (e) {
       log.notice(
@@ -347,6 +354,7 @@ function decryptColumns(
     const blobEpoch = crypto.parseHeader(bytes).keyEpoch;
     const dek = enc.ctx.deks.get(blobEpoch);
     if (!dek) {
+      if (enc.ctx.team) throw new TeamKeyMissing(enc.ctx.scope, blobEpoch);
       throw new EncryptedContentUnavailable(
         `${table}: no key for epoch ${blobEpoch}`,
       );
@@ -381,6 +389,7 @@ export async function pushOnce(
 ): Promise<SyncResult> {
   if (!syncData.isLocalSyncContext()) return emptySyncResult();
   const res: SyncResult = { pushed: 0, pulled: 0, conflicts: 0, skipped: 0 };
+  await teamKeys.adoptExistingTeamKeys();
   await ensurePersonalScopeKey(client);
   const enc = makeEncryptionResolver();
   for (const meta of syncData.syncedTablesFor(syncData.currentSyncTier())) {
@@ -422,6 +431,7 @@ async function pushTable(
   onProgress?: SyncProgressFn,
 ): Promise<void> {
   let cursor = Number(getKV(pushKey(table)) ?? "0");
+  let firstRequeued = Number.POSITIVE_INFINITY;
 
   for (;;) {
     // Pull a page of THIS table's outbox entries in seq order (SQL-filtered, so
@@ -440,6 +450,10 @@ async function pushTable(
     let safeCursor = cursor;
     let stop = false;
     for (const e of batch) {
+      if (e.seq >= firstRequeued) {
+        stop = true; // back at the entries this run put off
+        break;
+      }
       // Only act on the coalesced (latest) entry for a row; earlier duplicates
       // are covered by it. But every entry still gates cursor advancement.
       if (latestByRow.get(e.row_id) === e) {
@@ -448,6 +462,8 @@ async function pushTable(
           stop = true;
           break; // do NOT advance past this seq — retry next cycle
         }
+        if (outcome === "wait")
+          firstRequeued = Math.min(firstRequeued, syncData.requeueOutbox(e));
         // "ok" → fall through and advance
       }
       safeCursor = e.seq;
@@ -465,9 +481,12 @@ async function pushTable(
   }
 }
 
-type PushOutcome = "ok" | "stop";
+type PushOutcome = "ok" | "stop" | "wait";
 
-/** Push one coalesced outbox entry. "stop" => leave it pending (quota/error). */
+/**
+ * Push one coalesced outbox entry. "stop" => leave it pending (quota/error). "wait" =>
+ * leave it pending, but carry on with the others: a team's key isn't confirmed yet.
+ */
 async function pushEntry(
   client: SupabaseClient,
   e: syncData.OutboxEntry,
@@ -628,7 +647,7 @@ async function pushEntry(
     if (mode === "on") {
       if (!targetScope) return "stop";
       const ctx = await enc.ctxForScope(targetScope);
-      if (!ctx || ctx.currentEpoch === null) return "stop";
+      if (!ctx || ctx.currentEpoch === null) return teamScope ? "wait" : "stop";
       encCtx = ctx;
     }
   }
@@ -797,7 +816,9 @@ export async function pullOnce(
 ): Promise<SyncResult> {
   if (!syncData.isLocalSyncContext()) return emptySyncResult();
   const res: SyncResult = { pushed: 0, pulled: 0, conflicts: 0, skipped: 0 };
+  await teamKeys.adoptExistingTeamKeys(); // before the server can add any
   const encResolver = makeEncryptionResolver();
+  let checkedWaiting = false;
 
   for (const meta of syncData.syncedTablesFor(syncData.currentSyncTier())) {
     // Emit BEFORE the locked/skip guards so a skipped table still advances the bar.
@@ -808,6 +829,11 @@ export async function pullOnce(
       pulled: res.pulled,
     });
     const touchedFts = new Set<string>();
+    // The key tables come first, so new team keys are here by now.
+    if (meta.encryptedColumns?.length && !checkedWaiting) {
+      checkedWaiting = true;
+      await rewindForNewTeamKeys(encResolver);
+    }
     let cursor = parseCursor(getKV(pullKey(meta.table)));
 
     // #1294: registry mirrors (orgs/scopes/members) are NOT keyset-pulled here — they are
@@ -880,8 +906,18 @@ export async function pullOnce(
         for (const remote of rows) {
           const ms = Date.parse(asString(remote.updated_at)) || 0;
           const rid = syncData.rowIdOf(meta.table, remote);
-          if (ms < cursor.ms || (ms === cursor.ms && rid <= cursor.id))
+          if (ms < cursor.ms) continue;
+          if (ms === cursor.ms && rid <= cursor.id) {
+            // A team key's row id lacks the team, so this can be another team's key of the
+            // same moment. acceptsPulledKeyRow drops the ones we have.
+            if (
+              meta.table === "scope_keys" &&
+              remote.scope_id !== remote.member_user_id &&
+              (await acceptsPulledKeyRow(meta, remote))
+            )
+              applyRemote(meta, remote, res, touchedFts, enc);
             continue;
+          }
           if (!(await acceptsPulledKeyRow(meta, remote))) {
             cursor = { ms, id: rid };
             advanced = true;
@@ -976,17 +1012,76 @@ async function acceptsPulledKeyRow(
     return false;
   }
   if (meta.table === "account_escrow") return true;
+  const scopeId = asString(remote.scope_id);
+  const memberUserId = asString(remote.member_user_id);
+  const wrapped = new Uint8Array(
+    Buffer.from(asString(remote.wrapped_dek), "base64"),
+  );
+  if (scopeId !== memberUserId) {
+    // Stored even if we can't tell yet who made it; that is checked on every use.
+    if (memberUserId.startsWith("eph:")) return false; // an invite, not ours
+    return teamKeys.acceptsRemoteTeamKeys(
+      scopeId,
+      memberUserId,
+      Number(remote.key_epoch ?? 0),
+      wrapped,
+    );
+  }
   const accepted = await keystore.acceptsRemoteScopeKey(
-    asString(remote.scope_id),
-    asString(remote.member_user_id),
+    scopeId,
+    memberUserId,
     Number(remote.key_epoch ?? 0),
-    new Uint8Array(Buffer.from(asString(remote.wrapped_dek), "base64")),
+    wrapped,
   );
   if (!accepted)
     log.notice(
       `sync: ignored a replacement for this account's own key (epoch ${asString(remote.key_epoch)})`,
     );
   return accepted;
+}
+
+const TEAM_WAITING_KV = "sync.teamWaiting"; // JSON: team id → epochs we skipped rows of
+
+function readTeamWaiting(): Record<string, number[]> {
+  return JSON.parse(getKV(TEAM_WAITING_KV) ?? "{}") as Record<string, number[]>;
+}
+
+/** Teams with entries that this device could not read yet. */
+export function teamsWaitingForKey(): string[] {
+  return Object.keys(readTeamWaiting());
+}
+
+function noteTeamWaiting({ scopeId, keyEpoch }: TeamKeyMissing): void {
+  const waiting = readTeamWaiting();
+  const epochs = waiting[scopeId] ?? [];
+  if (epochs.includes(keyEpoch)) return;
+  waiting[scopeId] = [...epochs, keyEpoch];
+  setKV(TEAM_WAITING_KV, JSON.stringify(waiting));
+  log.notice(
+    "sync: some team entries can't be read, because this device lacks the team's key. " +
+      "Run `lore sync status` for details.",
+  );
+}
+
+/** Pull the team tables again from the start once a key for skipped rows has arrived. */
+async function rewindForNewTeamKeys(
+  enc: ReturnType<typeof makeEncryptionResolver>,
+): Promise<void> {
+  if (enc.mode() !== "on") return;
+  const waiting = readTeamWaiting();
+  let arrived = false;
+  for (const [scopeId, epochs] of Object.entries(waiting)) {
+    const deks = (await enc.ctxForScope(scopeId))?.deks;
+    const missing = epochs.filter((epoch) => !deks?.has(epoch));
+    if (missing.length === epochs.length) continue;
+    arrived = true;
+    if (missing.length > 0) waiting[scopeId] = missing;
+    else delete waiting[scopeId];
+  }
+  if (!arrived) return;
+  for (const table of syncData.TEAM_CONTENT_TABLES)
+    setKV(pullKey(table), formatCursor({ ms: 0, id: "" }));
+  setKV(TEAM_WAITING_KV, JSON.stringify(waiting));
 }
 
 let personalKeyWarned = false;
@@ -1188,6 +1283,10 @@ function handlePulledRowConstraint(
   touchedFts: Set<string>,
   enc: EncSnapshot,
 ): void {
+  if (e instanceof TeamKeyMissing) {
+    noteTeamWaiting(e);
+    return;
+  }
   if (e instanceof EncryptedContentUnavailable) throw e;
   if (!isSqliteConstraintError(e)) throw e;
   // Deterministic convergence for a local-only secondary UNIQUE the FK-less remote
@@ -1249,6 +1348,16 @@ function applyRemote(
   syncData.assertLocalSyncParents(meta.table, remote, {
     allowMissing: isDeleted,
   });
+
+  // Team keys: no sync state, its row id can't tell two teams apart.
+  if (
+    meta.table === "scope_keys" &&
+    remote.scope_id !== remote.member_user_id
+  ) {
+    syncData.applyRemoteScopeKey(remote);
+    res.pulled++;
+    return;
+  }
 
   // A2 sub-PR 3b-2: the CRDT counter table is a grow-only join-semilattice — its
   // per-key MAX merge is idempotent + monotonic, so a remote row is ALWAYS safe to
@@ -1543,85 +1652,14 @@ async function withPhase<T>(
   }
 }
 
-/** A member's published identity public key from the remote `identity_pub` directory, or null. */
-async function fetchMemberPubKey(
-  client: SupabaseClient,
-  userId: string,
-): Promise<Uint8Array | null> {
-  const { data, error } = await client
-    .from("identity_pub")
-    .select("public_key")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error || !data?.public_key) return null;
-  return Buffer.from(data.public_key as string, "base64");
-}
-
-/**
- * Auto-wrap the scope DEK to co-members who have joined a team (e.g. via an E-5-c invite) but
- * don't yet hold a wrap at the current epoch — the "no follow-up" core of the invite flow. Called
- * from syncOnce on every tick. For each TEAM scope the caller ADMINS (and holds a DEK for), it
- * wraps to each OTHER member that has a published identity_pub but no scope_keys row at the admin's
- * current epoch. Idempotent (wrapScopeKeyForMember skips members already at ≥ the current epoch)
- * and cheap when there's nothing to do (the common case — no admined team scope — returns at once).
- * A member without a published key is left for a later tick; a per-member failure is swallowed so
- * one bad member can't abort the loop or the sync cycle.
- */
+/** Give confirmed teammates the keys of the teams I administer (see reconcileTeamKeys). */
 export async function reconcileScopeWraps(
   client: SupabaseClient,
 ): Promise<{ wrapped: number }> {
   if (!syncData.isLocalSyncContext()) return { wrapped: 0 };
-  const u = await getCurrentUser();
-  if (!u) return { wrapped: 0 };
-  const self = u.user_id;
-  // Team scopes I administer AND hold a DEK for (a scope_keys row for myself → I can wrap).
-  // Never my personal scope: the member list comes from the server, and nobody else belongs
-  // in it.
-  const adminScopes = db()
-    .query(
-      `SELECT DISTINCT sm.scope_id AS scopeId
-         FROM scope_members sm
-         JOIN scope_keys sk ON sk.scope_id = sm.scope_id AND sk.member_user_id = sm.user_id
-        WHERE sm.user_id = ? AND sm.role = 'admin' AND sm.scope_id <> sm.user_id`,
-    )
-    .all(self) as { scopeId: string }[];
-  if (adminScopes.length === 0) return { wrapped: 0 };
-
-  let wrapped = 0;
-  for (const { scopeId } of adminScopes) {
-    // The epoch a new member must be wrapped at = my current (highest) epoch for this scope.
-    const myEpoch =
-      (
-        db()
-          .query(
-            "SELECT MAX(key_epoch) AS e FROM scope_keys WHERE scope_id = ? AND member_user_id = ?",
-          )
-          .get(scopeId, self) as { e: number | null } | undefined
-      )?.e ?? 0;
-    // Co-members with NO wrap at >= my epoch (LEFT JOIN → NULL means none). Excludes self.
-    const behind = db()
-      .query(
-        `SELECT sm.user_id AS userId
-           FROM scope_members sm
-           LEFT JOIN scope_keys sk
-             ON sk.scope_id = sm.scope_id AND sk.member_user_id = sm.user_id
-            AND sk.key_epoch >= ?
-          WHERE sm.scope_id = ? AND sm.user_id <> ? AND sk.member_user_id IS NULL`,
-      )
-      .all(myEpoch, scopeId, self) as { userId: string }[];
-    for (const { userId } of behind) {
-      try {
-        const pub = await fetchMemberPubKey(client, userId);
-        if (!pub) continue; // hasn't published their identity yet — retry a later tick
-        await keystore.wrapScopeKeyForMember(scopeId, self, userId, pub);
-        wrapped++;
-      } catch {
-        // Best-effort: one member's wrap failure must not abort the loop or the sync cycle.
-      }
-    }
-  }
-  if (wrapped > 0) await pushOnce(client);
-  return { wrapped };
+  if (keystore.encryptionState() !== "on") return { wrapped: 0 };
+  const user = await getCurrentUser();
+  return user ? reconcileTeamKeys(client, user.user_id) : { wrapped: 0 };
 }
 
 let syncOnceInFlight: Promise<SyncResult> | null = null;
@@ -1693,11 +1731,9 @@ async function performSyncOnce(
   await reportDeviceProgress(client);
   // Publish this device's identity public key so admins can wrap the DEK to it (E-3, #827).
   await publishIdentityPub(client);
-  // Zero-follow-up invites (E-5-c): if I admin any team scope, wrap the DEK to co-members who
-  // joined (via an invite) and have published a key but hold no current-epoch wrap. Runs after
-  // the pull (so a member who just accepted is visible in the local scope_members mirror) and
-  // after publishIdentityPub (so the freshest keys are available). Best-effort: a wrap failure
-  // must never abort the sync cycle — it retries next tick. Cheap no-op when I admin no scopes.
+  // Give teammates I confirmed the keys of the teams I admin. Runs after the member list was
+  // refreshed. Best-effort: a wrap failure must never abort the sync cycle — it retries next
+  // tick. Cheap no-op without teams.
   try {
     await reconcileScopeWraps(client);
   } catch (e) {

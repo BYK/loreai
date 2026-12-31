@@ -7,6 +7,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { holdTeamKey } from "./helpers/team-key";
 import { randomUUID } from "node:crypto";
 import {
   crypto,
@@ -356,7 +357,7 @@ function enableAutoShare(id: string): void {
 
 async function unlockTeam(): Promise<void> {
   keystore.setPassphrase("test passphrase", FAST);
-  await keystore.getScopeKey(TEAM, USER, { mint: true });
+  await holdTeamKey(TEAM, USER);
 }
 
 async function request(

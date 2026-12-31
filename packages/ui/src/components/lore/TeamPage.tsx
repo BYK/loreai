@@ -122,7 +122,6 @@ export const TeamPage: Component = () => {
   const [inviteRole, setInviteRole] = createSignal<"editor" | "viewer">(
     "viewer",
   );
-  const [inviteEmail, setInviteEmail] = createSignal("");
   const [offlineInvite, setOfflineInvite] = createSignal(false);
   const [inviteReceipt, setInviteReceipt] =
     createSignal<TeamInviteReceipt | null>(null);
@@ -172,7 +171,6 @@ export const TeamPage: Component = () => {
     setRemoveError(null);
     setInviteReceipt(null);
     setInviteError("");
-    setInviteEmail("");
     setOfflineInvite(false);
     clipboard.reset();
     setActionError("");
@@ -456,13 +454,11 @@ export const TeamPage: Component = () => {
         ws.client.inviteTeamMember(current.team?.id ?? teamId(), {
           role: inviteRole(),
           offline: offlineInvite(),
-          ...(inviteEmail().trim() ? { email: inviteEmail().trim() } : {}),
         }),
       );
       if (epoch !== actionEpoch) return;
       setStaleMemberId(null);
       setInviteReceipt(receipt);
-      setInviteEmail("");
       setOfflineInvite(false);
     } catch (error) {
       if (epoch !== actionEpoch) return;
@@ -1048,7 +1044,7 @@ export const TeamPage: Component = () => {
                     class="mt-3 flex flex-wrap items-end gap-3"
                     onSubmit={(event) => void submitInvite(event)}
                   >
-                    <label class="flex flex-col gap-1 text-xs text-muted">
+                    <label class="flex w-full flex-col gap-1 text-xs text-muted sm:w-auto">
                       Role
                       <select
                         aria-label="Invite role"
@@ -1063,19 +1059,6 @@ export const TeamPage: Component = () => {
                         <option value="viewer">Viewer</option>
                         <option value="editor">Editor</option>
                       </select>
-                    </label>
-                    <label class="flex w-full min-w-0 flex-col gap-1 text-xs text-muted sm:min-w-56 sm:flex-1">
-                      Email (optional)
-                      <input
-                        aria-label="Invite email"
-                        type="email"
-                        maxLength={320}
-                        value={inviteEmail()}
-                        class="h-9 rounded-md border border-input bg-surface px-3 text-sm text-text"
-                        onInput={(event) =>
-                          setInviteEmail(event.currentTarget.value)
-                        }
-                      />
                     </label>
                     <label class="flex min-h-9 items-center gap-2 text-xs text-muted">
                       <input
@@ -1360,10 +1343,17 @@ export const TeamPage: Component = () => {
                   </code>
                 </div>
                 <p class="text-xs text-muted">
-                  {receipt().invite.emailed
-                    ? "Invite email sent."
-                    : "Share this command with the teammate securely."}
+                  Send this command to the teammate by chat or another private
+                  channel. They get the team's memory once your Lore has synced
+                  after that.
                 </p>
+                <Show when={receipt().invite.replaced_key}>
+                  <p class="text-xs text-text" role="status">
+                    The team's key was from an older version of Lore and has
+                    been replaced. Everyone else in the team needs their own
+                    invite to read what is added from now on.
+                  </p>
+                </Show>
                 <Show when={clipboard.copied()}>
                   <p class="text-xs text-muted" role="status">
                     Accept command copied.

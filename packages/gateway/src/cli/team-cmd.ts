@@ -29,16 +29,17 @@ import {
   createTeamInvite,
   discoverGitHubContributors,
   identityLabel,
-  isEmailAddress,
   listDomainJoinRequests,
   listTeams,
+  membersWithoutKey,
   rejectDomainJoin,
   removeTeamMember,
+  replaceTeamKey,
   requestDomainJoin,
-  sendInviteEmail,
   setTeamRole,
   teamMembers,
   teamMemberProfiles,
+  type TeamSummary,
 } from "../team";
 import {
   decidePromotionService,
@@ -50,7 +51,7 @@ import {
 } from "../promotions";
 
 const USAGE =
-  "Usage: lore team [list | members <scope> | discover [repo...] [--invite <team>] [--role editor|viewer] | create <name> | add <scope> <userId> [role] | remove <scope> <userId> | leave <team> | set-role <scope> <userId> <role> | invite [<scope>] <invitee> [--role editor|viewer] [--email <hint>] [--offline] | accept <token> | link <team> [--project <path>] | unlink [--project <path>] | review [--project <path>] [--team <team>] | propose <knowledge-id> | approve <request-id> [--note <text>] | reject <request-id> [--note <text>] | withdraw <request-id> | review-policy <team> <required|optional> | policy <manual|auto> [--project <path>] | domain <claim <org> <domain> [--role member] | request <org> <domain> | requests <org> | approve <request-id> | reject <request-id>>]";
+  "Usage: lore team [list | members <scope> | discover [repo...] [--invite <team>] [--role editor|viewer] | create <name> | add <scope> <userId> [role] | remove <scope> <userId> | leave <team> | set-role <scope> <userId> <role> | invite [<scope>] <invitee> [--role editor|viewer] [--email <hint>] [--offline] | accept <token> | rotate-key <team> | link <team> [--project <path>] | unlink [--project <path>] | review [--project <path>] [--team <team>] | propose <knowledge-id> | approve <request-id> [--note <text>] | reject <request-id> [--note <text>] | withdraw <request-id> | review-policy <team> <required|optional> | policy <manual|auto> [--project <path>] | domain <claim <org> <domain> [--role member] | request <org> <domain> | requests <org> | approve <request-id> | reject <request-id>>]";
 
 function reportPromotionFailure(result: {
   code: string;
@@ -77,6 +78,41 @@ async function memberLabels(
   }
 }
 
+/** A team the caller belongs to, by name or id. Reports it if there is none. */
+async function findTeam(
+  client: Parameters<typeof listTeams>[0],
+  ref: string,
+): Promise<TeamSummary | null> {
+  const team = (await listTeams(client)).find(
+    (item) =>
+      item.scopeId === ref ||
+      item.name.toLocaleLowerCase() === ref.toLocaleLowerCase(),
+  );
+  if (team) return team;
+  console.error(`Team not found: ${ref}`);
+  process.exitCode = 1;
+  return null;
+}
+
+/** Who can't read what the team adds from now on, and what to do about it. */
+async function reportWithoutKey(
+  client: Parameters<typeof listTeams>[0],
+  team: string,
+  userIds: string[],
+): Promise<void> {
+  if (userIds.length === 0) return;
+  const labels = await memberLabels(client, team);
+  console.log(
+    `  Without the new key: ${userIds.map((id) => labels.get(id) ?? "Former member").join(", ")}.\n` +
+      "  They can't read what the team adds from now on. Once they have updated Lore, send each of\n" +
+      `  them their own link: lore team invite ${team} <name>`,
+  );
+}
+
+const SEND_HINT =
+  "Send it by chat or another private channel. It works once. Lore doesn't email it, because the\n" +
+  "sync server could then read the team's memory.";
+
 export async function commandTeam(
   positionals: string[],
   values: Record<string, unknown>,
@@ -99,6 +135,7 @@ export async function commandTeam(
     "set-role",
     "invite",
     "accept",
+    "rotate-key",
   ]);
   if (MUTATING.has(sub)) {
     if (keystore.encryptionState() !== "on") {
@@ -133,8 +170,13 @@ export async function commandTeam(
         const scope = positionals[1];
         if (!scope) return usage();
         const labels = await memberLabels(client, scope);
+        const withoutKey = await membersWithoutKey(client, scope);
         for (const m of await teamMembers(client, scope))
-          console.log(`${labels.get(m.userId) ?? "Former member"}  ${m.role}`);
+          console.log(
+            `${labels.get(m.userId) ?? "Former member"}  ${m.role}${
+              withoutKey.includes(m.userId) ? "  (needs an invite link)" : ""
+            }`,
+          );
         break;
       }
       case "discover": {
@@ -178,10 +220,9 @@ export async function commandTeam(
           return;
         }
 
-        // Resolve --invite <team> ahead of the discovery call so we can pass invite_to_scope into
-        // the EF and have it mint+email server-side (E-5-d-2 + E-5-e). The admin pre-checks
+        // Resolve --invite <team> ahead of the discovery call: the admin pre-checks
         // (resolveWritableScope + scopeMemberRole mirror) save us a wasted round trip when the
-        // invitee isn't actually allowed to invite to the named scope.
+        // caller isn't actually allowed to invite to the named scope.
         const inviteRef = values.invite as string | undefined;
         let resolvedInvite: {
           scopeId: string;
@@ -250,38 +291,20 @@ export async function commandTeam(
           }
         }
 
-        // Server-side invite phase — the EF has already minted+emailed (best-effort), and the report
-        // tells us how many went by email vs how many came back unsent (no resolvable recipient).
-        if (resolvedInvite && discovery.invited) {
-          const inv = discovery.invited;
-          if (inv.total === 0) {
-            console.log(
-              "\nNo accessible repos with contributors found (nothing to invite).",
-            );
+        if (discovery.invited) {
+          const { role, links, overCap } = discovery.invited;
+          if (links.length === 0) {
+            console.log("\nNobody to invite.");
             break;
           }
           console.log(
-            `\n${inv.role} invites to scope ${inv.scopeId}: ` +
-              `emailed ${inv.emailed}, no-email ${inv.noEmail}` +
-              (inv.overCap > 0 ? `, skipped ${inv.overCap} (over cap)` : "") +
-              ".",
+            `\nMade ${links.length} ${role} invite(s)` +
+              (overCap > 0 ? `, skipped ${overCap} (over cap)` : "") +
+              ". Send each person their own:",
           );
-          const printable = inv.results.filter(
-            (r) => r.status !== "emailed" && r.token,
-          );
-          if (printable.length > 0) {
-            console.log("\nCould not email — share these manually:");
-            for (const r of printable) {
-              console.log(
-                `  ${r.login} (${r.status}):\n    lore team accept ${r.token}`,
-              );
-            }
-          }
-          if (inv.emailed === 0 && printable.length === 0 && inv.total > 0) {
-            console.log(
-              "\nNo invites sent. Either nobody had a resolvable email or all sends failed.",
-            );
-          }
+          for (const { login, token } of links)
+            console.log(`  ${login}:\n    lore team accept ${token}`);
+          console.log(SEND_HINT);
           break;
         }
 
@@ -308,7 +331,8 @@ export async function commandTeam(
         console.log(
           wrapped
             ? `Added ${userId} and shared the team key.`
-            : `Added ${userId}. They have not published an encryption key yet — re-run \`lore team add\` once they've synced so they can decrypt.`,
+            : `Added ${userId}. They can read the team's memory once they open an invite link:\n` +
+                `  lore team invite ${scope} <name>`,
         );
         break;
       }
@@ -321,10 +345,7 @@ export async function commandTeam(
         console.log(
           `Removed ${labels.get(userId) ?? userId} and rotated the team key to epoch ${newEpoch} (${rewrapped} member(s) re-wrapped).`,
         );
-        if (skipped.length > 0)
-          console.log(
-            `  Warning: ${skipped.length} member(s) had no published key and lost access until re-added: ${skipped.map((id) => labels.get(id) ?? "Former member").join(", ")}`,
-          );
+        await reportWithoutKey(client, scope, skipped);
         if (unlinkedProjects > 0)
           console.log(`  Unlinked ${unlinkedProjects} local project(s).`);
         break;
@@ -338,16 +359,8 @@ export async function commandTeam(
           process.exitCode = 1;
           return;
         }
-        const team = (await listTeams(client)).find(
-          (item) =>
-            item.scopeId === teamRef ||
-            item.name.toLocaleLowerCase() === teamRef.toLocaleLowerCase(),
-        );
-        if (!team) {
-          console.error(`Team not found: ${teamRef}`);
-          process.exitCode = 1;
-          return;
-        }
+        const team = await findTeam(client, teamRef);
+        if (!team) return;
         const labels = await memberLabels(client, team.scopeId);
         const { newEpoch, rewrapped, skipped, unlinkedProjects } =
           await removeTeamMember(client, team.scopeId, user.user_id);
@@ -356,7 +369,7 @@ export async function commandTeam(
         );
         if (skipped.length > 0)
           console.log(
-            `  Warning: ${skipped.length} member(s) had no published key and lost access until re-added: ${skipped.map((id) => labels.get(id) ?? "Former member").join(", ")}`,
+            `  Warning: ${skipped.length} member(s) can't read what is added from now on, until another admin sends them an invite link: ${skipped.map((id) => labels.get(id) ?? "Former member").join(", ")}`,
           );
         if (unlinkedProjects > 0)
           console.log(`  Unlinked ${unlinkedProjects} local project(s).`);
@@ -462,64 +475,61 @@ export async function commandTeam(
         // --email takes precedence as the hint label; otherwise the invitee positional hint.
         const hint = email ?? inviteeHint;
         const offline = values.offline === true;
-        const token = await createTeamInvite(client, scope.id, role, hint, {
-          offline,
-        });
-        // E-5-e (server-side resolve): when the hint is NOT a real email, treat it as a GitHub
-        // login and let the Edge Function look up the recipient server-side (Lore email first,
-        // GitHub public email fallback). For that path we must pass provider_token — acquire it on
-        // demand (cache hits keep this cheap).
-        const willEmail = !!hint;
-        let emailed = false;
-        let emailedVia: string | null = null;
-        if (willEmail) {
-          let providerToken: string | undefined;
-          if (!isEmailAddress(hint)) {
-            try {
-              const acquired = await acquireGitHubProviderToken({
-                noBrowser: !!values["no-browser"],
-              });
-              providerToken = acquired.providerToken;
-            } catch {
-              // No provider_token and the user is offline/cache-empty — the EF will return false
-              // and we fall through to manual printing. Don't hard-fail the invite.
-            }
-          }
-          const result = await sendInviteEmail(client, token, hint, {
-            providerToken,
-          });
-          emailed = result.ok;
-          emailedVia = result.resolvedVia;
-        }
+        const { token, replacedKey } = await createTeamInvite(
+          client,
+          scope.id,
+          role,
+          hint,
+          { offline },
+        );
         console.log(
           `Invite created (${role}${hint ? `, for ${hint}` : ""}${offline ? ", offline" : ""}). It expires in 14 days.\n` +
+            `The invitee runs:\n\n  lore team accept ${token}\n\n${SEND_HINT}\n` +
             (offline
-              ? "This token carries a one-time decryption key — treat it like a password and prefer a private channel.\n"
-              : "") +
-            (emailed
-              ? `Emailed the join link to ${
-                  emailedVia === "lore_email" ||
-                  emailedVia === "github_public_email"
-                    ? "the resolved address"
-                    : (hint ?? "the address")
-                }.\n`
-              : willEmail && hint && isEmailAddress(hint)
-                ? "Could not send the email — share the link manually below.\n"
-                : hint && !isEmailAddress(hint)
-                  ? "No email on file to send — share the link manually below.\n"
-                  : "") +
-            `Share this with the invitee — they run:\n\n  lore team accept ${token}\n`,
+              ? "Until it is used, this token alone can decrypt the team's memory. Treat it like a password."
+              : "They get the team's memory once your Lore, or another admin's, has synced after that."),
         );
+        if (replacedKey) {
+          console.log(
+            "\nThe team's key was from an older version of Lore and has been replaced.",
+          );
+          await reportWithoutKey(
+            client,
+            scope.id,
+            await membersWithoutKey(client, scope.id),
+          );
+        }
         break;
       }
       case "accept": {
         const token = positionals[1];
         if (!token) return usage();
-        const { scopeId, role } = await acceptTeamInvite(client, token);
-        console.log(
-          `Joined team scope ${scopeId} as ${role}. Shared memory will decrypt once an admin's ` +
-            `next sync shares the team key (automatic — no action needed).`,
+        const { scopeId, role, keys } = await acceptTeamInvite(client, token);
+        const next = {
+          ready: "You can read the team's memory now.",
+          waiting:
+            "You can read the team's memory once an admin's Lore has synced, usually within minutes.",
+          none:
+            "This link was made by an older version of Lore, so it can't give you the team's memory.\n" +
+            "Ask the admin to update Lore and send you a new one.",
+        }[keys];
+        console.log(`Joined team scope ${scopeId} as ${role}.\n${next}`);
+        break;
+      }
+      case "rotate-key": {
+        const teamRef = positionals[1];
+        if (!teamRef) return usage();
+        const team = await findTeam(client, teamRef);
+        if (!team) return;
+        const { keyEpoch, recipients, withoutKey } = await replaceTeamKey(
+          client,
+          team.scopeId,
         );
+        console.log(
+          `Replaced the key of "${team.name}" (epoch ${keyEpoch}, shared with ${recipients.length} teammate(s)).\n` +
+            "  Invite links that were not used yet no longer work.",
+        );
+        await reportWithoutKey(client, team.scopeId, withoutKey);
         break;
       }
       case "link": {

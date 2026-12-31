@@ -9,8 +9,7 @@
  *    store for conversations/knowledge, protected by the db file's 0600 mode.
  *    Encryption protects only what is pushed to the REMOTE.
  *  - Per-scope DEK (32 bytes), wrapped (HPKE) to the account public key, in
- *    `scope_keys`. The DEK plaintext is NEVER persisted — it is unwrapped on demand
- *    and cached in memory for the process.
+ *    `scope_keys`. The DEK plaintext is NEVER persisted — it is unwrapped on demand.
  *  - Escrow: the account secret wrapped by an Argon2id(passphrase) KEK in
  *    `account_escrow`, so a fresh device recovers the SAME account key with the
  *    passphrase (C-3 syncs the escrow + scope_keys rows). A per-device keypair /
@@ -21,11 +20,12 @@
  * (scope == member) this device only SEALS under a DEK whose wrap proves that this
  * account's own identity key made it (wrapDekAuthenticated). Wraps without that proof,
  * which is all of them before it was added, still open what was sealed under them.
+ * Teams follow the same idea with their teammates' keys, see ./team-keys.
  *
  * HPKE wrap/unwrap are async (WebCrypto), so DEK operations are async; escrow
  * (Argon2id + XChaCha) is sync.
  */
-import { db, withSyncApplying } from "../db";
+import { db } from "../db";
 import {
   DEFAULT_KDF_PARAMS,
   deriveKek,
@@ -41,7 +41,6 @@ import {
   unwrapWithKek,
   type WrapContext,
   wrapDekAuthenticated,
-  wrapDekForMember,
   wrapWithKek,
 } from "./keys";
 
@@ -60,44 +59,28 @@ export class KeystoreLockedError extends Error {
   }
 }
 
-/**
- * Thrown by getScopeKey(..., { mint: false }) when a scope has no wrapped DEK for this member
- * yet — a joining team member whose admin has not group-wrapped the scope's DEK to them. The
- * caller must DEFER (the DEK is unavailable this cycle), NEVER mint a fresh (divergent) key.
- */
+/** Thrown when there is no key this device may seal with. */
 export class ScopeKeyUnavailable extends Error {
-  constructor(scopeId: string, memberUserId: string) {
-    super(
-      `no wrapped DEK for scope ${scopeId} member ${memberUserId} — awaiting an admin group-wrap`,
-    );
+  constructor(scopeId: string) {
+    super(`no usable encryption key for ${scopeId}`);
     this.name = "ScopeKeyUnavailable";
   }
 }
 
 // Process-lifetime caches. Cleared by lock(); tests get a fresh db + call lock().
 let identityCache: Keypair | null = null;
-const dekCache = new Map<string, Uint8Array>();
-// In-flight getScopeKey promises, keyed by scopeId (same key as dekCache). Dedups
-// concurrent first-use calls for one scope so exactly ONE DEK is generated + stored —
-// otherwise two racing callers each generate a DEK and the second write clobbers the
-// first, permanently orphaning anything the losing caller encrypted.
+// In-flight getScopeKey promises, keyed by user id. Dedups concurrent first-use calls so
+// exactly ONE key is generated and stored.
 const pendingScopeKey = new Map<string, Promise<Uint8Array>>();
-// Bumped by lock()/installIdentity. An in-flight loadOrCreateScopeKey captures the
-// epoch at start and only writes its result into dekCache if the epoch is unchanged —
-// so a promise that was already resolving when lock() cleared the cache (or when the
-// identity was swapped) can NEVER repopulate it with now-stale key material.
-let keystoreEpoch = 0;
 
 function toU8(v: unknown): Uint8Array {
   return new Uint8Array(v as Uint8Array);
 }
 
-/** Clear in-memory key material (identity + DEK cache). Also used to simulate a fresh process/device in tests. */
+/** Clear in-memory key material. Also used to simulate a fresh process/device in tests. */
 export function lock(): void {
   identityCache = null;
-  dekCache.clear();
   pendingScopeKey.clear();
-  keystoreEpoch++;
 }
 
 /** True if this device already holds the account identity locally. */
@@ -157,10 +140,6 @@ export function getAccountIdentity(): Keypair {
   return kp;
 }
 
-/** dekCache / pendingScopeKey are keyed by (scope, epoch): each rotation epoch has its OWN DEK. */
-const dekKey = (scopeId: string, epoch: number): string =>
-  `${scopeId}\x1f${epoch}`;
-
 /** All rotation epochs this device holds a wrap for, for (scope, member), ascending. */
 export function scopeKeyEpochs(
   scopeId: string,
@@ -188,56 +167,20 @@ export function currentScopeEpoch(
 }
 
 /**
- * The DEK for a scope at a given epoch. Minted + wrapped to the account key on first use
- * (personal v1: `memberUserId` defaults to `scopeId`). Otherwise unwrapped from the stored
- * `scope_keys` row for that epoch. Cached in memory per (scope, epoch) — each rotation epoch has
- * its own DEK. `epoch` defaults to the scope's CURRENT (highest) epoch (what encrypt seals at);
- * decrypt passes the blob's pinned epoch to open past-rotation ciphertext.
+ * The key to seal personal data with. Minted and wrapped to the account key on first use,
+ * otherwise unwrapped from the stored `scope_keys` row. Teams have their own rules, see
+ * ./team-keys.
  */
-export function getScopeKey(
-  scopeId: string,
-  memberUserId: string = scopeId,
-  opts?: { mint?: boolean; epoch?: number },
-): Promise<Uint8Array> {
-  if (
-    opts?.epoch === undefined &&
-    scopeId === memberUserId &&
-    scopeKeyEpochs(scopeId).length > 0
-  ) {
-    return personalSealingKey(scopeId);
-  }
-  const epoch = opts?.epoch ?? currentScopeEpoch(scopeId, memberUserId);
-  const ckey = dekKey(scopeId, epoch);
-  const cached = dekCache.get(ckey);
-  if (cached) return Promise.resolve(cached);
-  const inflight = pendingScopeKey.get(ckey);
+export function getScopeKey(userId: string): Promise<Uint8Array> {
+  if (scopeKeyEpochs(userId).length > 0) return personalSealingKey(userId);
+  // Shared by concurrent callers, so that exactly one key is minted.
+  const inflight = pendingScopeKey.get(userId);
   if (inflight) return inflight;
-  // mint defaults to true (the personal / DEK-originator path). A JOINING team member MUST
-  // pass mint:false: the scope's DEK is minted once by its originator and wrapped to each
-  // member — if a member without a wrap yet minted a FRESH DEK here it would diverge from the
-  // scope's real key, making everyone's ciphertext mutually unreadable. mint:false instead
-  // throws ScopeKeyUnavailable so the caller defers until an admin group-wraps the DEK to them.
-  //
-  // mint:false is a DIVERGENCE-SAFETY guard, NOT an access-control boundary. Access control is
-  // enforced by RLS (a member reads only their own scope_keys row) + HPKE (an unwrap needs the
-  // member's own secret). One device = one identity; a warm dekCache hit is proof THIS device's
-  // user already legitimately unwrapped this per-scope DEK, so returning it (below) regardless
-  // of memberUserId is correct — memberUserId only selects which wrap row to unwrap on a MISS,
-  // and every member's wrap yields the same per-scope DEK. Never treat this flag as authz.
-  const mint = opts?.mint ?? true;
-  const p = loadOrCreateScopeKey(scopeId, memberUserId, epoch, mint).finally(
-    () => {
-      // Delete only if THIS promise is still the registered one — a lock()/installIdentity
-      // may have cleared the map and a newer call may have registered its own promise.
-      if (pendingScopeKey.get(ckey) === p) pendingScopeKey.delete(ckey);
-    },
-  );
-  // Only the MINTING promise is shared as the in-flight one: it produces the scope DEK, so
-  // every concurrent caller (mint:true OR a mint:false read racing it) may safely await it. A
-  // mint:false read that will REJECT (no wrap yet) must NOT be registered — otherwise a
-  // concurrent mint:true originator would receive that rejection via the shared slot and fail
-  // to mint (keyed by (scope,epoch), not intent). An unregistered read still caches on success.
-  if (mint) pendingScopeKey.set(ckey, p);
+  const p = createPersonalScopeKey(userId).finally(() => {
+    // lock()/installIdentity may have cleared the map, and a newer call registered its own.
+    if (pendingScopeKey.get(userId) === p) pendingScopeKey.delete(userId);
+  });
+  pendingScopeKey.set(userId, p);
   return p;
 }
 
@@ -308,7 +251,7 @@ export async function loadPersonalScopeKeys(
 async function personalSealingKey(userId: string): Promise<Uint8Array> {
   const { sealingEpoch, deks } = await loadPersonalScopeKeys(userId);
   const dek = sealingEpoch === null ? undefined : deks.get(sealingEpoch);
-  if (!dek) throw new ScopeKeyUnavailable(userId, userId);
+  if (!dek) throw new ScopeKeyUnavailable(userId);
   return dek;
 }
 
@@ -331,7 +274,7 @@ export async function preparePersonalScopeKey(
 
 /**
  * Whether a pulled wrap may be stored. Once this device holds a personal key it can prove
- * is its own, only another such key may take its place.
+ * is its own, only another such key may take its place. (Teams: see acceptsRemoteTeamKeys.)
  */
 export async function acceptsRemoteScopeKey(
   scopeId: string,
@@ -395,52 +338,10 @@ export function personalKeyWarnings(userId: string): {
   };
 }
 
-function assertShareable(scopeId: string, selfUserId: string): void {
-  if (scopeId === selfUserId) {
-    throw new Error("the personal encryption key is never shared");
-  }
-}
-
-async function loadOrCreateScopeKey(
-  scopeId: string,
-  memberUserId: string,
-  epoch: number,
-  mint: boolean,
-): Promise<Uint8Array> {
-  const kEpoch = keystoreEpoch;
-  const id = getAccountIdentity();
-  const ctx: WrapContext = { scopeId, memberUserId, keyEpoch: epoch };
-  // Only persist into the shared cache if no lock()/identity-swap happened while we
-  // were awaiting — otherwise a stale key would leak back in after invalidation. The
-  // caller that requested this DEK still receives it (it asked before the reset).
-  const cache = (dek: Uint8Array): void => {
-    if (keystoreEpoch === kEpoch) dekCache.set(dekKey(scopeId, epoch), dek);
-  };
-  const row = db()
-    .query(
-      "SELECT wrapped_dek AS w FROM scope_keys WHERE scope_id = ? AND member_user_id = ? AND key_epoch = ?",
-    )
-    .get(scopeId, memberUserId, epoch) as { w: unknown } | undefined;
-  if (row) {
-    const dek = await openStoredWrap(id, toU8(row.w), ctx);
-    cache(dek);
-    return dek;
-  }
-  // No wrap for this epoch. NEVER mint a ROTATED epoch (rotateScopeKey creates those) and never
-  // mint when the caller forbade it (a joining member awaiting a group-wrap). Only the DEK
-  // ORIGINATOR mints — always at epoch 0.
-  if (!mint || epoch !== 0) {
-    throw new ScopeKeyUnavailable(scopeId, memberUserId);
-  }
-  const dek = generateDek();
-  const wrapped =
-    scopeId === memberUserId
-      ? await wrapPersonalScopeKey(id, dek, scopeId, epoch)
-      : await wrapDekForMember(id.publicKey, dek);
+async function createPersonalScopeKey(userId: string): Promise<Uint8Array> {
+  const wrapped = await preparePersonalScopeKey(userId, 0);
   const now = Date.now();
-  // ON CONFLICT DO NOTHING: if an epoch-0 row already exists — a concurrent writer won the race —
-  // keep theirs and never clobber. Read the persisted row back and unwrap THAT so every caller
-  // converges on the one stored DEK; a lost insert can never leave earlier ciphertext unopenable.
+  // A concurrent writer's row wins; read back whichever was stored.
   db()
     .query(
       `INSERT INTO scope_keys
@@ -448,21 +349,13 @@ async function loadOrCreateScopeKey(
        VALUES (?, ?, ?, 0, ?, ?)
        ON CONFLICT(scope_id, member_user_id, key_epoch) DO NOTHING`,
     )
-    .run(scopeId, memberUserId, Buffer.from(wrapped), now, now);
-  const stored = db()
-    .query(
-      "SELECT wrapped_dek AS w FROM scope_keys WHERE scope_id = ? AND member_user_id = ? AND key_epoch = 0",
-    )
-    .get(scopeId, memberUserId) as { w: unknown };
-  const finalDek = await openStoredWrap(id, toU8(stored.w), ctx);
-  cache(finalDek);
-  return finalDek;
+    .run(userId, userId, Buffer.from(wrapped), now, now);
+  return personalSealingKey(userId);
 }
 
 /**
  * Store/replace a wrapped DEK row (used by C-3 pull to apply a peer/other-device's
- * scope_keys row). Invalidates the in-memory DEK cache for that scope so the next
- * getScopeKey unwraps the applied value.
+ * scope_keys row).
  */
 export function putWrappedScopeKey(
   scopeId: string,
@@ -490,193 +383,6 @@ export function putWrappedScopeKey(
       now,
       updatedAt,
     );
-  // Invalidate only THIS epoch's cached DEK — a pulled canonical wrap may replace a device's
-  // divergent local mint at the same epoch (lost first-write-wins race), so the next
-  // getScopeKey for (scope, epoch) must re-unwrap the applied value. Other epochs are untouched.
-  dekCache.delete(dekKey(scopeId, keyEpoch));
-}
-
-export interface PreparedScopeKeyRotation {
-  dek: Uint8Array;
-  wraps: { userId: string; wrappedDek: Uint8Array }[];
-  keystoreEpoch: number;
-}
-
-export async function prepareScopeKeyRotation(
-  members: { userId: string; publicKey: Uint8Array }[],
-): Promise<PreparedScopeKeyRotation> {
-  const capturedEpoch = keystoreEpoch;
-  const dek = generateDek();
-  const wraps = await Promise.all(
-    members.map(async (member) => ({
-      userId: member.userId,
-      wrappedDek: await wrapDekForMember(member.publicKey, dek),
-    })),
-  );
-  return { dek, wraps, keystoreEpoch: capturedEpoch };
-}
-
-export function persistScopeKeyRotation(
-  scopeId: string,
-  newEpoch: number,
-  rotation: PreparedScopeKeyRotation,
-): void {
-  const now = Date.now();
-  for (const wrap of rotation.wraps) {
-    putWrappedScopeKey(scopeId, wrap.userId, wrap.wrappedDek, newEpoch, now);
-  }
-  if (keystoreEpoch === rotation.keystoreEpoch) {
-    dekCache.set(dekKey(scopeId, newEpoch), rotation.dek);
-  }
-}
-
-/**
- * Rotate the scope's DEK (E-4c-3): mint a FRESH DEK and wrap it to EACH remaining member at
- * `newEpoch`, INSERTing new rows while OLD-epoch rows are retained (so past blobs stay
- * decryptable). New content seals at `newEpoch` once it is the highest local epoch. `newEpoch`
- * MUST be allocated server-atomically by the `remove_scope_member_rotating` RPC so concurrent
- * member removals never mint the same epoch with divergent DEKs. `members` MUST include the caller
- * (self) with their own public key, or the rotator locks itself out of the new epoch. Members +
- * their identity public keys are supplied by the caller (CLI/registry).
- */
-export async function rotateScopeKey(
-  scopeId: string,
-  newEpoch: number,
-  members: { userId: string; publicKey: Uint8Array }[],
-): Promise<void> {
-  const rotation = await prepareScopeKeyRotation(members);
-  persistScopeKeyRotation(scopeId, newEpoch, rotation);
-}
-
-/**
- * Group-wrap: an ADMIN wraps a scope's DEK to another member's identity public key and stores
- * the `scope_keys(scope, member)` row locally (the sync engine pushes it to the remote so the
- * member's device can pull + unwrap it). `selfUserId` is the caller, whose own self-wrap holds
- * the scope DEK. HPKE: only `memberPublicKey` is needed — the member unwraps with their secret.
- *
- * FAIL-CLOSED: the self-lookup is `mint:false`. The caller must ALREADY hold the scope DEK
- * (throws ScopeKeyUnavailable otherwise) — this primitive NEVER originates a key. That closes a
- * fork hazard: an admin-by-role who does not yet hold their own wrap (e.g. the window between
- * add_scope_member(...,'admin') and their wrap arriving) must not mint a FRESH divergent DEK and
- * then propagate it. Origination is a separate, explicit step (the DEK originator mints via the
- * normal content-encrypt path / getScopeKey(scope) before wrapping to anyone).
- *
- * The wrap is sealed at the scope's CURRENT epoch (read from the caller's own row), so this
- * stays correct once rotation (E-4c-3) bumps epochs. IDEMPOTENT: skips the write if the member
- * already holds a wrap at this epoch or newer — HPKE is non-deterministic, so re-wrapping would
- * emit different ciphertext that the remote first-write-wins guard (0012) rejects as poison.
- */
-export async function wrapScopeKeyForMember(
-  scopeId: string,
-  selfUserId: string,
-  memberUserId: string,
-  memberPublicKey: Uint8Array,
-): Promise<void> {
-  assertShareable(scopeId, selfUserId);
-  const dek = await getScopeKey(scopeId, selfUserId, { mint: false });
-  const epochOf = (member: string): number | undefined =>
-    (
-      db()
-        .query(
-          "SELECT key_epoch AS e FROM scope_keys WHERE scope_id = ? AND member_user_id = ? ORDER BY key_epoch DESC LIMIT 1",
-        )
-        .get(scopeId, member) as { e: number } | undefined
-    )?.e;
-  const epoch = epochOf(selfUserId) ?? 0;
-  const existing = epochOf(memberUserId);
-  if (existing !== undefined && existing >= epoch) return; // already wrapped at ≥ this epoch
-  const wrapped = await wrapDekForMember(memberPublicKey, dek);
-  putWrappedScopeKey(scopeId, memberUserId, wrapped, epoch, Date.now());
-}
-
-/** The synthetic scope_keys member id for an ephemeral-invite wrap (E-5-c-2 offline). Keyed by the
- * ephemeral PUBLIC key (base64), which is public and known to the accepting invitee (returned as
- * `eph_pub` by accept_scope_invite), so the invitee can locate the row to unwrap. */
-export function ephemeralMemberId(ephPubB64: string): string {
-  return `eph:${ephPubB64}`;
-}
-
-/**
- * OFFLINE INVITE (E-5-c-2, admin side): wrap the scope's CURRENT DEK to a caller-supplied ephemeral
- * PUBLIC key and store it as a synthetic `scope_keys` row (member `eph:<pub>`) at the current epoch.
- * The wrap row rides the normal push. The ephemeral keypair is generated by the CALLER (so it can
- * record eph_pub with the invite RPC and hold the secret for the token) and this is invoked only
- * AFTER the invite token exists — so a failed create_scope_invite never leaves an orphaned eph row.
- * The ephemeral SECRET NEVER touches this function or the server.
- *
- * Fail-closed: uses `getScopeKey(..., mint:false)` — the caller must already hold the DEK. Security:
- * the stored row is only the DEK wrapped to the eph PUBLIC key, unreadable without the secret. On
- * accept the invitee RETIRES this wrap (deletes it both sides), so the token secret has nothing left
- * to unwrap. A leaked token is only exploitable by an existing scope member (eph reads are
- * is_member-gated) — who already holds the DEK — so it grants no net capability; combined with
- * single-use + short expiry that is the accepted residual (no rotation, which is an admin-only team
- * action the editor/viewer invitee cannot perform).
- */
-export async function mintEphemeralInviteWrap(
-  scopeId: string,
-  selfUserId: string,
-  ephKeypair: { publicKey: Uint8Array },
-): Promise<void> {
-  assertShareable(scopeId, selfUserId);
-  const dek = await getScopeKey(scopeId, selfUserId, { mint: false });
-  const epoch = currentScopeEpoch(scopeId, selfUserId);
-  const wrapped = await wrapDekForMember(ephKeypair.publicKey, dek);
-  const ephPubB64 = Buffer.from(ephKeypair.publicKey).toString("base64");
-  putWrappedScopeKey(
-    scopeId,
-    ephemeralMemberId(ephPubB64),
-    wrapped,
-    epoch,
-    Date.now(),
-  );
-}
-
-/**
- * OFFLINE INVITE (E-5-c-2, invitee side): unwrap the scope DEK from the ephemeral-invite wrap using
- * the token's ephemeral SECRET, then re-wrap it to THIS device's own identity at the wrap's epoch
- * so the invitee holds a normal self-wrap. Reads the `eph:<ephPub>` row that the accept-side pull
- * delivered locally. Throws if the row is absent (pull hasn't landed) or the secret is wrong (HPKE
- * auth failure). Does NOT rotate — the caller instead RETIRES (deletes) the ephemeral wrap so the
- * token secret can never unwrap it again (rotation is an admin-only team action; deleting the spent
- * single-use wrap is the correct retirement for an editor/viewer invitee).
- */
-export async function adoptEphemeralInviteWrap(
-  scopeId: string,
-  selfUserId: string,
-  ephPubB64: string,
-  ephSecret: Uint8Array,
-): Promise<void> {
-  const row = db()
-    .query(
-      "SELECT wrapped_dek AS w, key_epoch AS e FROM scope_keys WHERE scope_id = ? AND member_user_id = ? ORDER BY key_epoch DESC LIMIT 1",
-    )
-    .get(scopeId, ephemeralMemberId(ephPubB64)) as
-    | { w: unknown; e: number }
-    | undefined;
-  if (!row) throw new Error("ephemeral invite wrap not found for scope");
-  const dek = await unwrapDek(ephSecret, toU8(row.w)); // HPKE auth fails on a wrong/tampered secret
-  const id = getAccountIdentity();
-  const selfWrap = await wrapDekForMember(id.publicKey, dek);
-  // Capture-suppressed: scope_keys_insert is admin-only, so an editor/viewer invitee cannot push
-  // their own wrap — this row is LOCAL-ONLY (the admin's reconcile writes the remote copy). Leaving
-  // it un-suppressed would enqueue an outbox row that fails RLS on push and wedges the cursor.
-  withSyncApplying(() =>
-    putWrappedScopeKey(scopeId, selfUserId, selfWrap, row.e, Date.now()),
-  );
-}
-
-/** Delete the local `eph:<pub>` scope_keys row after it has been adopted, under capture-suppression
- * (no outbox DELETE — a non-admin invitee can't push a scope_keys delete; the remote row is retired
- * via the `retire_ephemeral_invite` RPC instead). Idempotent. */
-export function deleteEphemeralInviteWrap(
-  scopeId: string,
-  ephPubB64: string,
-): void {
-  withSyncApplying(() =>
-    db()
-      .query("DELETE FROM scope_keys WHERE scope_id = ? AND member_user_id = ?")
-      .run(scopeId, ephemeralMemberId(ephPubB64)),
-  );
 }
 
 export interface EscrowRecord {
@@ -770,9 +476,7 @@ function installIdentity(secretKey: Uint8Array): void {
   // Swapping the identity invalidates all cached + in-flight DEKs (they may have been
   // unwrapped under the previous identity). Bump the epoch so any in-flight
   // loadOrCreateScopeKey cannot write a stale DEK back into the cache after the swap.
-  dekCache.clear();
   pendingScopeKey.clear();
-  keystoreEpoch++;
 }
 
 function unlockWith(

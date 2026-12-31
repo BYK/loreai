@@ -26,13 +26,11 @@ import {
   createTeam,
   discoverGitHubContributors,
   identityLabel,
-  isEmailAddress,
   listDomainJoinRequests,
   listTeams,
   removeTeamMember,
   rejectDomainJoin,
   requestDomainJoin,
-  sendInviteEmail,
   setTeamRole,
   teamMembers,
   teamMemberProfiles,
@@ -330,7 +328,11 @@ async function acceptInvite(
   try {
     const joined = await acceptTeamInvite(access.client, body.token);
     return json({
-      joined: { scope_id: joined.scopeId, role: joined.role },
+      joined: {
+        scope_id: joined.scopeId,
+        role: joined.role,
+        keys: joined.keys,
+      },
     });
   } catch (error) {
     return teamRpcError(error);
@@ -627,24 +629,11 @@ async function createInvite(
   const body = await readObjectBody(req);
   if (body instanceof Response) return body;
   if (
-    Object.keys(body).some(
-      (key) => key !== "role" && key !== "email" && key !== "offline",
-    ) ||
+    Object.keys(body).some((key) => key !== "role" && key !== "offline") ||
     (body.role !== "editor" && body.role !== "viewer") ||
-    (body.email !== undefined && typeof body.email !== "string") ||
     (body.offline !== undefined && typeof body.offline !== "boolean")
   ) {
     return errorResponse(400, "invalid_request", "Invalid invite request");
-  }
-  if (
-    typeof body.email === "string" &&
-    (body.email.length > 320 || !isEmailAddress(body.email))
-  ) {
-    return errorResponse(
-      400,
-      "invalid_request",
-      "email must be a valid address",
-    );
   }
   const access = await teamMutationAccess(scopeId, config);
   if (access instanceof Response) return access;
@@ -655,19 +644,13 @@ async function createInvite(
       "Only team admins can invite members.",
     );
   try {
-    const email =
-      typeof body.email === "string" ? body.email.trim() : undefined;
-    const token = await createTeamInvite(
+    const { token, replacedKey } = await createTeamInvite(
       access.client,
       scopeId,
       body.role,
-      email,
+      undefined,
       { offline: body.offline === true },
     );
-    const emailed =
-      email && body.offline !== true
-        ? (await sendInviteEmail(access.client, token, email)).ok
-        : false;
     return json(
       {
         invite: {
@@ -676,7 +659,7 @@ async function createInvite(
           expires_in_days: 14,
           token,
           accept_command: `lore team accept ${token}`,
-          emailed,
+          replaced_key: replacedKey,
         },
       },
       201,

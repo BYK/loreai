@@ -24,6 +24,7 @@ import {
   setProjectScope,
   setKV,
   syncData,
+  teamKeys,
 } from "@loreai/core";
 import {
   afterAll,
@@ -1219,6 +1220,7 @@ describe.skipIf(SKIP)("sync engine self-leave", () => {
     mockUid = member;
     keystore.setPassphrase("member pass", { params: fastKdf });
     await publishIdentityPub(clientFor(member));
+    const memberKey = keystore.getAccountIdentity().publicKey;
 
     keystore.lock();
     db().exec(
@@ -1231,6 +1233,7 @@ describe.skipIf(SKIP)("sync engine self-leave", () => {
     const client = clientFor(admin);
     const scope = await createTeam(client, "Self-leave sync");
     await addTeamMember(client, scope, member, "admin");
+    teamKeys.confirmKey(scope, member, memberKey);
 
     const projectPath = "/tmp/lore-self-leave-sync";
     const projectId = ensureProject(projectPath, "Self-leave sync");

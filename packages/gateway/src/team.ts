@@ -20,9 +20,23 @@ import {
   keystore,
   setProjectScope,
   syncData,
+  teamKeys,
 } from "@loreai/core";
 import { getCurrentUser } from "./supabase";
-import { publishIdentityPub, pullOnce, pushOnce } from "./sync";
+import { publishIdentityPub, pullOnce, refreshRegistryMirror } from "./sync";
+import {
+  createTeamKey,
+  insertInviteWrap,
+  insertProofs,
+  putTeamKeyWrap,
+  rotateTeamKey,
+  serverKeyEpoch,
+  TeamRpcError,
+  unconfirmed,
+  updateTeammates,
+  vouchFor,
+  wrapsForServer,
+} from "./team-keys";
 
 export interface TeamSummary {
   scopeId: string;
@@ -40,14 +54,7 @@ export interface TeamMemberProfile {
   email: string | null;
 }
 
-export class TeamRpcError extends Error {
-  constructor(
-    message: string,
-    readonly code: string | null,
-  ) {
-    super(message);
-  }
-}
+export { TeamRpcError } from "./team-keys";
 
 /** A repo's contributor roster with a Lore-membership flag per contributor (E-5-d, #630). */
 export interface DiscoveredContributor {
@@ -76,14 +83,9 @@ export interface DiscoveredRepo {
  * (everyone typically gets triage via org rules). `/contributors` returns the commit-attribution
  * roster instead, which is what admins actually want when scanning "who worked here".
  *
- * Optional `invite` opts in to server-side invite minting+emailing. When provided:
- *   - `scopeId` is the UUID of the team to invite to; the EF enforces admin via `scope_role` + RLS.
- *   - `role` is `editor` (default) or `viewer`.
- *   - The EF mints one invite per distinct contributor, resolves each recipient server-side (Lore
- *     email preferred, GitHub public email fallback), and emails them via `send-invite-email`.
- *   - Contributors without a resolvable email get a token back in `invited.results[]` for manual
- *     share — the gateway prints them.
- *   - The resolved recipient email NEVER round-trips through the gateway.
+ * Optional `invite` also makes one invite link per distinct contributor (or only for `inviteLogins`),
+ * for the admin to send. The Edge Function could make and email them, but a link holds a secret that
+ * the server must not see (createTeamInvite).
  */
 export async function discoverGitHubContributors(
   client: SupabaseClient,
@@ -97,9 +99,6 @@ export async function discoverGitHubContributors(
     provider_token: providerToken,
     repos,
   };
-  if (invite) body.invite_to_scope = invite.scopeId;
-  if (invite) body.invite_role = invite.role;
-  if (inviteLogins) body.invite_logins = inviteLogins;
   const { data, error } = await client.functions.invoke("github-discover", {
     body,
   });
@@ -113,26 +112,6 @@ export async function discoverGitHubContributors(
         on_lore: boolean;
       }>;
     }>;
-    invited?: {
-      scope_id: string;
-      role: string;
-      total: number;
-      emailed: number;
-      no_email: number;
-      over_cap: number;
-      results: Array<{
-        login: string;
-        status:
-          | "emailed"
-          | "no_email"
-          | "forbidden"
-          | "invite_failed"
-          | "send_failed"
-          | "skipped";
-        resolved_via: "lore_email" | "github_public_email" | null;
-        token?: string;
-      }>;
-    };
   };
   const discoveredRepos = (payload.repos ?? []).map((r) => ({
     repo: r.repo,
@@ -144,21 +123,8 @@ export async function discoverGitHubContributors(
   }));
   return {
     repos: discoveredRepos,
-    invited: payload.invited
-      ? {
-          scopeId: payload.invited.scope_id,
-          role: payload.invited.role as "editor" | "viewer",
-          total: payload.invited.total,
-          emailed: payload.invited.emailed,
-          noEmail: payload.invited.no_email,
-          overCap: payload.invited.over_cap,
-          results: payload.invited.results.map((r) => ({
-            login: r.login,
-            status: r.status,
-            resolvedVia: r.resolved_via,
-            token: r.token,
-          })),
-        }
+    invited: invite
+      ? await inviteContributors(client, discoveredRepos, invite, inviteLogins)
       : undefined,
   };
 }
@@ -166,22 +132,34 @@ export async function discoverGitHubContributors(
 export interface DiscoverInviteReport {
   scopeId: string;
   role: "editor" | "viewer";
-  total: number;
-  emailed: number;
-  noEmail: number;
+  links: { login: string; token: string }[];
+  /** People past the limit for one go. */
   overCap: number;
-  results: Array<{
-    login: string;
-    status:
-      | "emailed"
-      | "no_email"
-      | "forbidden"
-      | "invite_failed"
-      | "send_failed"
-      | "skipped";
-    resolvedVia: "lore_email" | "github_public_email" | null;
-    token?: string;
-  }>;
+}
+
+const MAX_INVITES = 200;
+
+async function inviteContributors(
+  client: SupabaseClient,
+  repos: DiscoveredRepo[],
+  { scopeId, role }: { scopeId: string; role: "editor" | "viewer" },
+  logins?: string[],
+): Promise<DiscoverInviteReport> {
+  const selected = logins && new Set(logins.map((l) => l.toLowerCase()));
+  const people = distinctContributors(repos).filter(
+    ({ login }) => !selected || selected.has(login.toLowerCase()),
+  );
+  const links: DiscoverInviteReport["links"] = [];
+  for (const { login } of people.slice(0, MAX_INVITES)) {
+    const { token } = await createTeamInvite(client, scopeId, role, login);
+    links.push({ login, token });
+  }
+  return {
+    scopeId,
+    role,
+    links,
+    overCap: Math.max(0, people.length - MAX_INVITES),
+  };
 }
 
 /**
@@ -207,39 +185,57 @@ async function selfUserId(): Promise<string> {
   return u.user_id;
 }
 
-/** A member's published identity public key (base64 → bytes), or null if they haven't published. */
-async function memberPubKey(
+/**
+ * Members, other than us, whose key this device can't vouch for: they need an invite link before
+ * they get the team's next key. Empty if this device has no confirmed key itself.
+ */
+export async function membersWithoutKey(
   client: SupabaseClient,
-  userId: string,
-): Promise<Uint8Array | null> {
-  const { data, error } = await client
-    .from("identity_pub")
-    .select("public_key")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error || !data?.public_key) return null;
-  return Buffer.from(data.public_key as string, "base64");
+  scopeId: string,
+): Promise<string[]> {
+  if (keystore.encryptionState() !== "on") return [];
+  const self = await selfUserId();
+  const { vouchingEpoch } = await teamKeys.loadTeamKeys(scopeId, self);
+  if (vouchingEpoch === null) return [];
+  const members = await teamMembers(client, scopeId);
+  return unconfirmed(
+    scopeId,
+    self,
+    members.map((m) => m.userId),
+  );
 }
 
-async function memberPubKeyForRotation(
+/** Take in everyone who can be confirmed right now. Do this before a key is replaced. */
+async function refreshTeammates(
   client: SupabaseClient,
-  userId: string,
-): Promise<Uint8Array | null> {
-  const { data, error } = await client
-    .from("identity_pub")
-    .select("public_key")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error)
-    throw new TeamRpcError(
-      `identity_pub: ${error.message}`,
-      error.code ?? null,
-    );
-  if (!data?.public_key) return null;
-  return Buffer.from(data.public_key as string, "base64");
+  scopeId: string,
+  self: string,
+): Promise<MemberSummary[]> {
+  const members = await teamMembers(client, scopeId);
+  await updateTeammates(
+    client,
+    scopeId,
+    self,
+    new Set(members.map((m) => m.userId)),
+    members.some((m) => m.userId === self && m.role === "admin"),
+  );
+  return members;
 }
 
-/** List the team members of a scope (RLS: readable by any member). */
+/** Replace a team's key. Only confirmed teammates get the new one. */
+export async function replaceTeamKey(
+  client: SupabaseClient,
+  scopeId: string,
+): Promise<{ keyEpoch: number; recipients: string[]; withoutKey: string[] }> {
+  const self = await selfUserId();
+  const memberIds = (await refreshTeammates(client, scopeId, self)).map(
+    (m) => m.userId,
+  );
+  const result = await rotateTeamKey(client, scopeId, self, memberIds);
+  return { ...result, withoutKey: unconfirmed(scopeId, self, memberIds) };
+}
+
+/** Members of a team (visible to any member via RLS). */
 export async function teamMembers(
   client: SupabaseClient,
   scopeId: string,
@@ -303,8 +299,8 @@ export async function listTeams(
 }
 
 /**
- * Create a team scope and mint its DEK wrapped to the creator (admin + first member). The
- * scope_keys@0 row is pushed so it lands on the remote for later group-wrapping. Returns the id.
+ * Create a team scope and its first key, wrapped to the creator (admin + first member).
+ * Returns the id.
  */
 export async function createTeam(
   client: SupabaseClient,
@@ -314,16 +310,13 @@ export async function createTeam(
   if (error)
     throw new TeamRpcError(`create_team: ${error.message}`, error.code);
   const scopeId = data as string;
-  // Mint the team DEK (epoch 0), wrapped to the creator's own identity key.
-  await keystore.getScopeKey(scopeId, await selfUserId());
-  await pushOnce(client);
+  await createTeamKey(client, scopeId, await selfUserId());
   return scopeId;
 }
 
 /**
- * Add a member and wrap the team DEK to their published identity key so they can decrypt. If the
- * member hasn't published an identity key yet, membership still lands but no wrap is written
- * (`wrapped:false`) — re-run `add` once they've synced (published their key).
+ * Add a member by account id. The server says which account that is, so they get the team's keys
+ * only once they opened an invite link, unless this device already knows their key.
  */
 export async function addTeamMember(
   client: SupabaseClient,
@@ -338,15 +331,25 @@ export async function addTeamMember(
   });
   if (error)
     throw new TeamRpcError(`add_scope_member: ${error.message}`, error.code);
-  const pub = await memberPubKey(client, userId);
-  if (!pub) return { wrapped: false };
-  await keystore.wrapScopeKeyForMember(
+  const self = await selfUserId();
+  await refreshTeammates(client, scopeId, self);
+  const teammate = teamKeys
+    .confirmedTeammates(scopeId)
+    .find((t) => t.userId === userId);
+  const keys = await teamKeys.loadTeamKeys(scopeId, self);
+  if (
+    !teammate ||
+    keys.vouchingEpoch === null ||
+    keys.vouchingEpoch !== keys.sealingEpoch
+  )
+    return { wrapped: false };
+  await putTeamKeyWrap(
+    client,
     scopeId,
-    await selfUserId(),
-    userId,
-    pub,
+    keys.vouchingEpoch,
+    await teamKeys.wrapCurrentTeamKeys(scopeId, keys, teammate),
   );
-  await pushOnce(client);
+  teamKeys.markKeyGiven(scopeId, userId, keys.vouchingEpoch);
   return { wrapped: true };
 }
 
@@ -372,6 +375,9 @@ export async function setTeamRole(
  * Atomically remove a member, advance the scope epoch, and insert wraps for remaining members.
  * The new DEK stays in memory until the server commits; a failed call leaves local key state
  * untouched, while a post-commit crash recovers through the normal pulled scope_keys path.
+ *
+ * Only confirmed teammates get the new key. The others (`skipped`) can't read what is added
+ * from then on until they open an invite link.
  */
 export async function removeTeamMember(
   client: SupabaseClient,
@@ -387,23 +393,9 @@ export async function removeTeamMember(
   const self = await selfUserId();
   const leaving = userId === self;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { data: scope, error: scopeError } = await client
-      .from("scopes")
-      .select("key_epoch")
-      .eq("id", scopeId)
-      .maybeSingle();
-    if (scopeError)
-      throw new TeamRpcError(
-        `team key epoch: ${scopeError.message}`,
-        scopeError.code ?? null,
-      );
-    if (!scope)
-      throw new TeamRpcError("team key epoch: team not found", "P0002");
-    const expectedEpoch = Number(scope.key_epoch);
-    if (!Number.isInteger(expectedEpoch) || expectedEpoch < 0)
-      throw new Error("team key epoch: invalid remote epoch");
+    const expectedEpoch = await serverKeyEpoch(client, scopeId);
 
-    const members = await teamMembers(client, scopeId);
+    const members = await refreshTeammates(client, scopeId, self);
     const actor = members.find((member) => member.userId === self);
     if (!actor || actor.role !== "admin") {
       throw new TeamRpcError(
@@ -423,22 +415,45 @@ export async function removeTeamMember(
     }
     const targetRole = expectedRole ?? target.role;
     const remaining = members.filter((member) => member.userId !== userId);
-    const recipients: { userId: string; publicKey: Uint8Array }[] = [];
+    const confirmed = teamKeys.confirmedTeammates(scopeId);
+    const recipients: teamKeys.TeamMember[] = [];
     const skipped: string[] = [];
     for (const member of remaining) {
-      const publicKey =
+      const recipient =
         member.userId === self
-          ? keystore.getAccountIdentity().publicKey
-          : await memberPubKeyForRotation(client, member.userId);
-      if (publicKey) recipients.push({ userId: member.userId, publicKey });
+          ? {
+              userId: self,
+              publicKey: keystore.getAccountIdentity().publicKey,
+            }
+          : confirmed.find((t) => t.userId === member.userId);
+      if (recipient) recipients.push(recipient);
       else skipped.push(member.userId);
     }
+    if (
+      leaving &&
+      !recipients.some((r) =>
+        remaining.some((m) => m.userId === r.userId && m.role === "admin"),
+      )
+    )
+      throw new Error(
+        "another admin has to open an invite link before you leave, or nobody could give out the team's new key",
+      );
 
-    const rotation = await keystore.prepareScopeKeyRotation(recipients);
-    const wraps = rotation.wraps.map((wrap) => ({
-      member_user_id: wrap.userId,
-      wrapped_dek: Buffer.from(wrap.wrappedDek).toString("base64"),
-    }));
+    const keys = await teamKeys.loadTeamKeys(scopeId, self);
+    const prepared = await teamKeys.prepareTeamKey(
+      scopeId,
+      expectedEpoch + 1,
+      keys.trusted,
+      recipients,
+    );
+    // The server wants a wrap for everyone who published a key.
+    const wraps = wrapsForServer([
+      ...prepared.wraps,
+      ...skipped.map((id) => ({
+        userId: id,
+        wrappedDek: teamKeys.NO_KEY_YET,
+      })),
+    ]);
     const { data, error } = await client.rpc("remove_scope_member_rotating", {
       p_scope: scopeId,
       p_user: userId,
@@ -465,6 +480,7 @@ export async function removeTeamMember(
 
     let unlinkedProjects = 0;
     if (leaving) {
+      // The others are still known to each other from the key before.
       const projects = db()
         .query("SELECT id FROM projects WHERE tenant_id = ? AND scope_id = ?")
         .all(currentTenantId(), scopeId) as { id: string }[];
@@ -474,12 +490,18 @@ export async function removeTeamMember(
       }
       unlinkedProjects = projects.length;
     } else {
-      keystore.persistScopeKeyRotation(scopeId, newEpoch, rotation);
-      await pushOnce(client);
+      await teamKeys.storeTeamKey(self, prepared);
+      teamKeys.forgetTeammate(scopeId, userId);
+      await vouchFor(
+        client,
+        scopeId,
+        self,
+        recipients.filter((r) => r.userId !== self),
+      );
     }
     return {
       newEpoch,
-      rewrapped: wraps.length,
+      rewrapped: recipients.length,
       skipped,
       unlinkedProjects,
     };
@@ -491,18 +513,21 @@ export async function removeTeamMember(
 }
 
 /**
- * Mint a capability invite token for a scope (E-5-c). Admin-only + role ≤ editor is enforced
- * server-side (create_scope_invite). The token is an unguessable secret; whoever holds it and is
- * logged in can `acceptTeamInvite` to JOIN — it grants FETCH only (RLS is_member), never decrypt
- * (the DEK is wrapped to the new member by the admin's next sync, see reconcileScopeWraps).
- * `hint` is a free-text label for the admin's own reference; it is NOT resolved/verified.
+ * Mint an invite token for a scope (E-5-c). Admin-only + role ≤ editor is enforced server-side
+ * (create_scope_invite). `hint` is a free-text label for the admin's own reference; it is NOT
+ * resolved/verified.
  *
- * OFFLINE (`opts.offline`, E-5-c-2): the admin-never-returns escape hatch. Additionally mints an
- * ephemeral X25519 keypair, wraps the scope DEK to it (stored as an `eph:<pub>` scope_keys row,
- * pushed), and appends the ephemeral SECRET to the token (`<capability>.<base64url(secret)>`). The
- * invitee can then unwrap + adopt the DEK and RETIRE the ephemeral wrap WITHOUT the admin ever
- * coming back online. Cost: the token carries a decryption-capable key until the invitee accepts
- * (single-use) and retires it — hence opt-in, short expiry, private channel.
+ * The token is `<capability>.<base64url(secret)>`. The capability lets whoever holds it JOIN, which
+ * grants FETCH only (RLS is_member). The secret never reaches the server, and proves both sides' keys
+ * to each other (core crypto/team-keys.ts): the invitee gets the team's keys the next time an admin's
+ * device syncs. So never send a token through the server, for example in an email it sends.
+ *
+ * OFFLINE (`opts.offline`, E-5-c-2): the admin-never-returns escape hatch. The team's keys are wrapped
+ * to the token right away, so the invitee needs no admin's device. Cost: until the invitee accepts and
+ * retires it, the token alone decrypts the team's data — hence opt-in, and a private channel.
+ *
+ * A key from before invites worked this way may be known to the server and can't prove anything, so it
+ * is replaced first (`replacedKey`).
  */
 export async function createTeamInvite(
   client: SupabaseClient,
@@ -510,117 +535,56 @@ export async function createTeamInvite(
   role: "editor" | "viewer" = "editor",
   hint?: string,
   opts?: { offline?: boolean },
-): Promise<string> {
-  let ephPubB64: string | null = null;
-  let ephSecretSeg = "";
-  let ephKeypair: { publicKey: Uint8Array; secretKey: Uint8Array } | undefined;
-  if (opts?.offline) {
-    // Generate the ephemeral keypair up front (cheap, no DB write) so the RPC can record eph_pub —
-    // but DO NOT wrap/store/push the DEK yet. If create_scope_invite fails, we must not have left an
-    // orphaned eph scope_keys row on the server (it could never be retired without the token).
-    ephKeypair = crypto.generateIdentityKeypair();
-    ephPubB64 = Buffer.from(ephKeypair.publicKey).toString("base64");
-    // base64url (no padding) so the secret survives as a single token segment.
-    ephSecretSeg = `.${Buffer.from(ephKeypair.secretKey).toString("base64url")}`;
+): Promise<{ token: string; replacedKey: boolean }> {
+  const self = await selfUserId();
+  let keys = await teamKeys.loadTeamKeys(scopeId, self);
+  if (keys.sealingEpoch === null)
+    throw new Error(
+      "this device doesn't have the team's current key. Ask another admin for an invite link, or " +
+        "replace the key with `lore team rotate-key`",
+    );
+  const replacedKey = keys.vouchingEpoch !== keys.sealingEpoch;
+  if (replacedKey) {
+    await replaceTeamKey(client, scopeId);
+    keys = await teamKeys.loadTeamKeys(scopeId, self);
   }
+  const { invite, wrap } = await teamKeys.makeInvite(scopeId, keys, {
+    offline: opts?.offline === true,
+  });
   const { data, error } = await client.rpc("create_scope_invite", {
     p_scope: scopeId,
     p_role: role,
     p_hint: hint ?? null,
-    p_eph_pub: ephPubB64,
+    // Tells the invitee which kind it is.
+    p_eph_pub: opts?.offline ? wrap.userId.slice("eph:".length) : null,
   });
   if (error)
     throw new TeamRpcError(`create_scope_invite: ${error.message}`, error.code);
-  // Only AFTER the invite token exists: wrap the DEK to the ephemeral pubkey, store the eph row, and
-  // push it. An RPC failure above short-circuits before any eph row is created/pushed — no orphan.
-  if (ephKeypair) {
-    await keystore.mintEphemeralInviteWrap(
-      scopeId,
-      await selfUserId(),
-      ephKeypair,
-    );
-    await pushOnce(client); // ship the eph wrap so the invitee can pull it
-  }
-  return `${data as string}${ephSecretSeg}`;
-}
-
-/** Conservative "looks like an email" check — decides whether `--email` is a real address to send to. */
-export function isEmailAddress(s: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s.trim());
+  // Only AFTER the invite exists: an RPC failure must not leave an orphaned eph row behind.
+  await insertInviteWrap(client, scopeId, keys.vouchingEpoch as number, wrap);
+  // base64url (no padding) so the secret survives as a single token segment.
+  const secret = Buffer.from(invite.secretKey).toString("base64url");
+  return { token: `${data as string}.${secret}`, replacedKey };
 }
 
 /**
- * E-5-e (#630/#827): email a team invitee their join link via the `send-invite-email` Edge Function
- * (SMTP2GO). Best-effort — returns `{ ok: false }` (never throws) on any failure so the caller can
- * fall back to printing the token link; the invite itself already exists server-side.
+ * Redeem an invite token (E-5-c): self-add to the scope and pull, so the joined team shows in
+ * `lore team list`. An existing member uses it the same way, to get the keys of a team from before
+ * keys had to be confirmed.
  *
- * Recipient resolution happens server-side:
- *   - `hint` is a real email → sent as-is (`resolved_via: "explicit_email"`).
- *   - `hint` is a github login + `providerToken` → EF resolves Lore email first (preferred, via the
- *     `lore_emails_for_github_ids` rpc + GitHub /users/{login} for the numeric id), then GitHub
- *     public email; refuses (404) when neither exists.
- *   - `hint` is a github login WITHOUT providerToken → EF returns `no_resolvable_email`; we surface
- *     that as `{ ok: false }` so the caller can fall back to printing.
- *
- * IMPORTANT: the recipient email NEVER round-trips back through the gateway. The EF sends the SMTP
- * request server-side; the only thing we learn here is whether it sent + how the EF resolved it.
- */
-export async function sendInviteEmail(
-  client: SupabaseClient,
-  token: string,
-  hint: string,
-  opts?: { providerToken?: string | null },
-): Promise<{ ok: boolean; resolvedVia: string | null }> {
-  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(hint);
-  try {
-    const body: Record<string, string> = { token };
-    if (isEmail) {
-      body.email = hint;
-    } else {
-      body.github_login = hint;
-      if (opts?.providerToken) body.provider_token = opts.providerToken;
-    }
-    const { data, error } = await client.functions.invoke("send-invite-email", {
-      body,
-    });
-    if (error) return { ok: false, resolvedVia: null };
-    const payload = data as { resolved_via?: string } | null;
-    return {
-      ok: true,
-      resolvedVia:
-        typeof payload?.resolved_via === "string" ? payload.resolved_via : null,
-    };
-  } catch {
-    return { ok: false, resolvedVia: null };
-  }
-}
-
-/**
- * Redeem an invite token (E-5-c): self-add to the scope, publish this device's identity key so the
- * admin can wrap the DEK, and pull so the joined team shows in `lore team list`. Returns the scope
- * id + role.
- *
- * DEFAULT (capability token): content stays unreadable until the admin's next sync wraps the DEK to
- * this member (reconcileScopeWraps) — automatic, no follow-up on either side.
- *
- * OFFLINE (token carries a `.` ephemeral-secret suffix, E-5-c-2): after joining, unwrap the DEK from
- * the pulled `eph:<pub>` wrap using the token secret, re-wrap it to THIS identity, then RETIRE the
- * ephemeral wrap (delete the `eph:` row locally + remotely via retire_ephemeral_invite) so the
- * token's secret has nothing left to unwrap. The invitee can read pre-existing content immediately —
- * zero admin action, admin may be offline forever. No rotation (that is an admin-only team action);
- * the token is already single-use + short-lived + member-gated read, so deleting the spent wrap is
- * the correct, self-service retirement for an editor/viewer invitee.
+ * `keys` says how the team's keys come: they are here ("ready"), or they come once an admin's device
+ * has synced and checked the proof made with the token's secret ("waiting"). A token without a secret
+ * comes from an older Lore or from the server, and can't prove anything ("none").
  */
 export async function acceptTeamInvite(
   client: SupabaseClient,
   token: string,
-): Promise<{ scopeId: string; role: string }> {
-  // Split an optional ephemeral-secret suffix: `<capability>.<base64url(secret)>`. A capability-only
-  // token has no `.`, so `capability` is the whole string and `ephSecretB64url` is undefined.
-  const dot = token.indexOf(".");
-  const capability = dot >= 0 ? token.slice(0, dot) : token;
-  const ephSecretB64url = dot >= 0 ? token.slice(dot + 1) : undefined;
-
+): Promise<{
+  scopeId: string;
+  role: string;
+  keys: "ready" | "waiting" | "none";
+}> {
+  const [capability, secret] = token.split(".");
   const { data, error } = await client.rpc("accept_scope_invite", {
     p_token: capability,
   });
@@ -632,43 +596,71 @@ export async function acceptTeamInvite(
   if (!row?.out_scope_id) throw new Error("accept_scope_invite: empty result");
   const scopeId = row.out_scope_id as string;
   const role = row.out_role as string;
-  const ephPub = row.out_eph_pub as string | null;
-  // A token carrying an ephemeral secret MUST correspond to an offline invite the server recorded an
-  // eph_pub for. If the secret is present but eph_pub is null (token/invite mismatch or corruption),
-  // fail loudly rather than silently returning "joined" while never adopting the DEK — that would
-  // leave the invitee unable to decrypt with no signal that anything went wrong.
-  if (ephSecretB64url && !ephPub) {
-    throw new Error(
-      "invite token carries an offline key but the server has no matching ephemeral key — the token may be corrupt or not an offline invite",
-    );
-  }
-  // Publish our identity key so the admin's reconcile can wrap the DEK to us, then pull the
-  // membership mirror (+ the eph wrap, now readable as a member) so the team is visible locally.
+  const offline = Boolean(row.out_eph_pub);
+
+  // Older versions look up our key here. Then pull, so the team is visible locally.
   await publishIdentityPub(client);
   await pullOnce(client);
+  await refreshRegistryMirror(client);
 
-  // Offline path: adopt the DEK via the ephemeral secret, then retire the spent ephemeral wrap.
-  if (ephSecretB64url && ephPub) {
-    const self = await selfUserId();
-    const ephSecret = new Uint8Array(Buffer.from(ephSecretB64url, "base64url"));
-    // Unwrap the DEK with the token secret and re-wrap it to our own identity (at the eph epoch).
-    await keystore.adoptEphemeralInviteWrap(scopeId, self, ephPub, ephSecret);
-    // Retire the ephemeral wrap so the token secret can never unwrap it again: delete the remote row
-    // (member-callable definer RPC — the admin-only scope_keys_delete policy doesn't apply to us) and
-    // the local copy (capture-suppressed — a non-admin can't push a scope_keys DELETE).
+  const self = await selfUserId();
+  const have = await teamKeys.loadTeamKeys(scopeId, self);
+  if (have.sealingEpoch !== null && have.sealingEpoch === have.vouchingEpoch)
+    return { scopeId, role, keys: "ready" };
+  if (!secret) return { scopeId, role, keys: "none" };
+
+  const secretKey = new Uint8Array(Buffer.from(secret, "base64url"));
+  const inviteId = teamKeys.inviteMemberId({
+    secretKey,
+    publicKey: crypto.identityPublicKey(secretKey),
+  });
+  const { data: stored, error: storedError } = await client
+    .from("scope_keys")
+    .select("wrapped_dek, key_epoch")
+    .eq("scope_id", scopeId)
+    .eq("member_user_id", inviteId)
+    .maybeSingle();
+  if (storedError) throw new Error(`invite: ${storedError.message}`);
+  if (!stored)
+    throw new Error(
+      "this invite's key was not found. Ask the admin for a new invite link",
+    );
+  const keyEpoch = Number(stored.key_epoch);
+
+  if (offline) {
+    await teamKeys.keepInviteKeys(
+      scopeId,
+      self,
+      secretKey,
+      new Uint8Array(Buffer.from(stored.wrapped_dek as string, "base64")),
+      keyEpoch,
+    );
+    await refreshTeammates(client, scopeId, self); // publishes our own proof
+    // Retire the wrap so the token secret can never unwrap it again.
     const { error: retErr } = await client.rpc("retire_ephemeral_invite", {
       p_scope: scopeId,
-      p_eph_pub: ephPub,
+      p_eph_pub: inviteId.slice("eph:".length),
     });
     if (retErr) throw new Error(`retire_ephemeral_invite: ${retErr.message}`);
-    keystore.deleteEphemeralInviteWrap(scopeId, ephPub);
-    // B's freshly-adopted self-wrap stays LOCAL-ONLY: scope_keys_insert is admin-only, so an
-    // editor/viewer invitee cannot push their own wrap (and must not try — a 42501 would wedge the
-    // scope_keys cursor). B holds the DEK locally to decrypt now; the admin's reconcile writes B's
-    // remote wrap on the admin's next sync. We suppress capture on the local self-wrap so no
-    // un-pushable outbox row lingers.
+    return { scopeId, role, keys: "ready" };
   }
-  return { scopeId, role };
+
+  // Whatever the server has for us at this epoch doesn't open, and would be in the way.
+  await putTeamKeyWrap(client, scopeId, keyEpoch, {
+    userId: self,
+    wrappedDek: teamKeys.NO_KEY_YET,
+  });
+  const proof = teamKeys.answerInvite(scopeId, self, secretKey, keyEpoch);
+  await insertProofs(client, scopeId, keyEpoch, inviteId, [
+    {
+      member: {
+        userId: self,
+        publicKey: keystore.getAccountIdentity().publicKey,
+      },
+      proof,
+    },
+  ]);
+  return { scopeId, role, keys: "waiting" };
 }
 
 // --- Domain auto-join (E-5-b, Model B) ------------------------------------------------------------

@@ -20,10 +20,16 @@ import {
   it,
   vi,
 } from "vitest";
-import { publishIdentityPub } from "../src/sync";
 import {
+  publishIdentityPub,
+  reconcileScopeWraps,
+  refreshRegistryMirror,
+} from "../src/sync";
+import {
+  acceptTeamInvite,
   addTeamMember,
   createTeam,
+  createTeamInvite,
   removeTeamMember,
   teamMembers,
 } from "../src/team";
@@ -132,19 +138,13 @@ beforeEach(() => {
 describe.skipIf(SKIP)(
   "lore team — create / add / remove-with-rotation (E-4c-4)",
   () => {
-    it("create → add member (group-wrap) → remove member (rotate) end-to-end", async () => {
-      // --- B publishes its identity public key so an admin can wrap the DEK to it. ---
+    it("create → add member → invite link (group-wrap) → remove member (rotate) end-to-end", async () => {
+      // --- B's device, which will answer the invite further down. ---
       mockUid = member;
       keystore.setPassphrase("member pass", { params: FAST });
-      await publishIdentityPub(clientFor(member));
-      expect(
-        await h.client
-          .query(
-            "select count(*)::int n from public.identity_pub where user_id=$1",
-            [member],
-          )
-          .then((r) => r.rows[0].n),
-      ).toBe(1);
+      const memberDevice = db()
+        .query("SELECT * FROM account_identity")
+        .get() as Record<string, unknown>;
 
       // --- Switch to A's device: fresh identity, sync armed. ---
       wipeLocalIdentity();
@@ -162,9 +162,31 @@ describe.skipIf(SKIP)(
       ).toBe("admin");
       expect(await remoteWraps(scope)).toEqual(wraps([admin, 0]));
 
-      // add: B joins and the DEK is wrapped to B's published key.
+      // add: B joins, and gets the keys once it answered a link from A.
       const added = await addTeamMember(aClient, scope, member);
-      expect(added.wrapped).toBe(true);
+      expect(added.wrapped).toBe(false);
+      expect(await remoteWraps(scope)).toEqual(wraps([admin, 0]));
+      const { token } = await createTeamInvite(aClient, scope);
+      const adminDevice = db()
+        .query("SELECT * FROM account_identity")
+        .get() as Record<string, unknown>;
+      const useIdentity = (row: Record<string, unknown>) => {
+        keystore.lock();
+        db().exec("DELETE FROM account_identity");
+        const columns = Object.keys(row);
+        db()
+          .query(
+            `INSERT INTO account_identity (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+          )
+          .run(...(Object.values(row) as never[]));
+      };
+      useIdentity(memberDevice);
+      mockUid = member;
+      await acceptTeamInvite(clientFor(member), token);
+      useIdentity(adminDevice);
+      mockUid = admin;
+      await refreshRegistryMirror(aClient);
+      expect(await reconcileScopeWraps(aClient)).toEqual({ wrapped: 1 });
       expect(
         (await teamMembers(aClient, scope)).map((m) => m.userId).sort(),
       ).toEqual([admin, member].sort());

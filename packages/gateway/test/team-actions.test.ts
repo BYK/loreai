@@ -67,7 +67,6 @@ const teamMocks = vi.hoisted(() => {
     setTeamRole: vi.fn(),
     removeTeamMember: vi.fn(),
     createTeamInvite: vi.fn(),
-    sendInviteEmail: vi.fn(),
     isEmailAddress: vi.fn(),
   };
 });
@@ -220,6 +219,7 @@ beforeEach(() => {
   teamMocks.acceptTeamInvite.mockResolvedValue({
     scopeId: TEAM,
     role: "editor",
+    keys: "waiting",
   });
   teamMocks.discoverGitHubContributors.mockResolvedValue({ repos: [] });
   teamMocks.claimOrgDomain.mockResolvedValue(undefined);
@@ -243,10 +243,9 @@ beforeEach(() => {
     skipped: ["30000000-0000-4000-8000-000000000001"],
     unlinkedProjects: 0,
   });
-  teamMocks.createTeamInvite.mockResolvedValue("one-time-secret-token");
-  teamMocks.sendInviteEmail.mockResolvedValue({
-    ok: true,
-    resolvedVia: "explicit_email",
+  teamMocks.createTeamInvite.mockResolvedValue({
+    token: "one-time-secret-token",
+    replacedKey: true,
   });
   teamMocks.isEmailAddress.mockImplementation((email: string) =>
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()),
@@ -423,7 +422,7 @@ describe("team action routes", () => {
     );
     expect(accepted.status).toBe(200);
     expect(await accepted.json()).toEqual({
-      joined: { scope_id: TEAM, role: "editor" },
+      joined: { scope_id: TEAM, role: "editor", keys: "waiting" },
     });
     expect(teamMocks.acceptTeamInvite).toHaveBeenCalledWith(
       expect.anything(),
@@ -640,7 +639,7 @@ describe("team action routes", () => {
     });
   });
 
-  it("returns a receipt and sends email only for an explicit address", async () => {
+  it("returns the token in a receipt, for the admin to send", async () => {
     enableWrites();
     const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
     const withoutEmail = await request(
@@ -656,10 +655,9 @@ describe("team action routes", () => {
         expires_in_days: 14,
         token: "one-time-secret-token",
         accept_command: "lore team accept one-time-secret-token",
-        emailed: false,
+        replaced_key: true,
       },
     });
-    expect(teamMocks.sendInviteEmail).not.toHaveBeenCalled();
 
     const offlineInvite = await request(
       `/api/v1/teams/${TEAM}/invites`,
@@ -674,27 +672,14 @@ describe("team action routes", () => {
       undefined,
       { offline: true },
     );
-    expect(teamMocks.sendInviteEmail).not.toHaveBeenCalled();
 
-    const withEmail = await request(
-      `/api/v1/teams/${TEAM}/invites`,
-      "POST",
-      JSON.stringify({ role: "editor", email: "person@example.test" }),
-    );
-    expect(withEmail.status).toBe(201);
-    expect(teamMocks.sendInviteEmail).toHaveBeenCalledWith(
-      expect.anything(),
-      "one-time-secret-token",
-      "person@example.test",
-    );
-    expect((await withEmail.json()).invite.emailed).toBe(true);
     expect(stdout).not.toHaveBeenCalledWith(
       expect.stringContaining("one-time-secret-token"),
     );
     stdout.mockRestore();
   });
 
-  it("rejects malformed invite bodies, email addresses, and non-admin invitations", async () => {
+  it("rejects malformed invite bodies and non-admin invitations", async () => {
     enableWrites();
     for (const body of [
       "{",
@@ -711,7 +696,7 @@ describe("team action routes", () => {
         await request(
           `/api/v1/teams/${TEAM}/invites`,
           "POST",
-          JSON.stringify({ role: "viewer", email: "invalid" }),
+          JSON.stringify({ role: "viewer", email: "a@b.dev" }),
         )
       ).status,
     ).toBe(400);

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { holdTeamKey } from "./helpers/team-key";
+import { fakeTeamServer } from "./helpers/team-server";
 const promotionCycle = vi.hoisted(() => ({ calls: [] as string[] }));
 import {
   db,
@@ -17,6 +19,7 @@ import {
   keystore,
   crypto,
   syncData,
+  teamKeys,
   setProjectScope,
 } from "@loreai/core";
 
@@ -481,6 +484,7 @@ import {
   pushOnce,
   pullOnce,
   reconcileScopeWraps,
+  teamsWaitingForKey,
   refreshRegistryMirror,
   type SyncProgress,
   syncOnce,
@@ -709,11 +713,15 @@ describe("publishIdentityPub — identity directory (E-3b)", () => {
   });
 });
 
-describe("reconcileScopeWraps — auto-wrap the DEK to joined members (E-5-c)", () => {
+describe("reconcileScopeWraps — keys for confirmed teammates (E-5-c)", () => {
   const PP = { params: { t: 1, m: 256, p: 1 } };
   const SCOPE = "aaaaaaaa-0000-4000-8000-000000000001";
   const SELF = "00000000-0000-4000-8000-000000000001"; // == mockUserId
   const MEMBER = "bbbbbbbb-0000-4000-8000-000000000002";
+  const teammate = crypto.generateIdentityKeypair();
+  let server: ReturnType<typeof fakeTeamServer>;
+  const reconcile = () => reconcileScopeWraps(server.client);
+  const given = () => server.wraps.filter((r) => r.member_user_id === MEMBER);
 
   // Seed a local team roster row (registry mirror is normally pull-only; write directly for the unit).
   function addMember(scope: string, user: string, role: string): void {
@@ -724,96 +732,138 @@ describe("reconcileScopeWraps — auto-wrap the DEK to joined members (E-5-c)", 
       )
       .run(scope, user, role, Date.now());
   }
-  // Publish a member's identity public key to the remote directory (what `lore team accept` does).
-  function publishMemberPub(user: string): void {
-    const kp = crypto.generateIdentityKeypair();
-    remote.set("identity_pub", [
-      ...(remote.get("identity_pub") ?? []),
-      {
-        user_id: user,
-        public_key: Buffer.from(kp.publicKey).toString("base64"),
-        updated_at: "2020-01-01T00:00:00Z",
-      },
-    ]);
-  }
 
   beforeEach(() => {
     db().exec("DELETE FROM scope_members; DELETE FROM scopes");
-    keystore.setPassphrase("pw", PP); // unlock so getScopeKey can mint/unwrap
+    db().exec("DELETE FROM kv_meta WHERE key LIKE 'sync.team%'");
+    server = fakeTeamServer();
+    server.userId = SELF;
+    keystore.setPassphrase("pw", PP);
     syncData.enableSync("basic");
   });
 
-  test("no admined team scope → no-op (the common steady-state case)", async () => {
-    // I'm only a plain member here (role != admin), so nothing to reconcile.
+  test("a plain member gives out nothing", async () => {
     addMember(SCOPE, SELF, "editor");
-    expect(await reconcileScopeWraps(makeClient() as never)).toEqual({
-      wrapped: 0,
-    });
+    addMember(SCOPE, MEMBER, "editor");
+    await holdTeamKey(SCOPE, SELF);
+    teamKeys.confirmKey(SCOPE, MEMBER, teammate.publicKey);
+    expect(await reconcile()).toEqual({ wrapped: 0 });
   });
 
-  test("wraps the DEK to a member who is behind, then pushes", async () => {
+  test("a member the server made up gets nothing, whatever it says about their key", async () => {
     addMember(SCOPE, SELF, "admin");
     addMember(SCOPE, MEMBER, "editor");
-    await keystore.getScopeKey(SCOPE, SELF); // I hold the DEK@0 (self scope_keys row)
-    publishMemberPub(MEMBER);
-
-    const { wrapped } = await reconcileScopeWraps(makeClient() as never);
-    expect(wrapped).toBe(1);
-    // A local wrap row now exists for the member at my epoch (0)...
-    const local = db()
-      .query(
-        "SELECT key_epoch FROM scope_keys WHERE scope_id = ? AND member_user_id = ?",
-      )
-      .get(SCOPE, MEMBER) as { key_epoch: number } | undefined;
-    expect(local?.key_epoch).toBe(0);
-    // ...and it was pushed to the remote.
-    expect(
-      (remote.get("scope_keys") ?? []).some((r) => r.member_user_id === MEMBER),
-    ).toBe(true);
-  });
-
-  test("skips a member who has not published an identity key (retried next tick)", async () => {
-    addMember(SCOPE, SELF, "admin");
-    addMember(SCOPE, MEMBER, "editor");
-    await keystore.getScopeKey(SCOPE, SELF);
-    // MEMBER has NO identity_pub row → fetchMemberPubKey returns null → skip.
-    const { wrapped } = await reconcileScopeWraps(makeClient() as never);
-    expect(wrapped).toBe(0);
-    expect(
-      db()
-        .query(
-          "SELECT 1 FROM scope_keys WHERE scope_id = ? AND member_user_id = ?",
-        )
-        .get(SCOPE, MEMBER),
-    ).toBeNull();
-  });
-
-  test("is idempotent: a second run wraps nobody new (no churn, no push)", async () => {
-    addMember(SCOPE, SELF, "admin");
-    addMember(SCOPE, MEMBER, "editor");
-    await keystore.getScopeKey(SCOPE, SELF);
-    publishMemberPub(MEMBER);
-    expect((await reconcileScopeWraps(makeClient() as never)).wrapped).toBe(1);
-    // Second pass: MEMBER already holds a wrap at >= my epoch → nothing to do.
-    expect((await reconcileScopeWraps(makeClient() as never)).wrapped).toBe(0);
-  });
-
-  test("best-effort: a per-member wrap failure does not abort the run", async () => {
-    addMember(SCOPE, SELF, "admin");
-    addMember(SCOPE, MEMBER, "editor");
-    await keystore.getScopeKey(SCOPE, SELF);
-    // A corrupt (non-base64-decodable-to-a-valid-key) pub makes wrapScopeKeyForMember throw;
-    // the loop swallows it and returns wrapped:0 rather than propagating.
-    remote.set("identity_pub", [
-      {
+    await holdTeamKey(SCOPE, SELF);
+    for (const maker of ["team", "eph:AAAA"])
+      server.proofs.push({
+        scope_id: SCOPE,
+        key_epoch: 0,
         user_id: MEMBER,
-        public_key: "not-a-real-key",
-        updated_at: "2020-01-01T00:00:00Z",
-      },
-    ]);
-    await expect(reconcileScopeWraps(makeClient() as never)).resolves.toEqual({
-      wrapped: 0,
+        maker,
+        public_key: Buffer.from(teammate.publicKey).toString("base64"),
+        proof: Buffer.alloc(32).toString("base64"),
+      });
+    server.wraps.push({
+      scope_id: SCOPE,
+      member_user_id: "eph:AAAA",
+      wrapped_dek: Buffer.alloc(100).toString("base64"),
+      key_epoch: 0,
     });
+    expect(await reconcile()).toEqual({ wrapped: 0 });
+    expect(given()).toEqual([]);
+  });
+
+  test("an answered invite counts for an admin, and for someone in the team", async () => {
+    addMember(SCOPE, SELF, "editor");
+    addMember(SCOPE, MEMBER, "editor");
+    await holdTeamKey(SCOPE, SELF);
+    const { invite, wrap } = await teamKeys.makeInvite(
+      SCOPE,
+      await teamKeys.loadTeamKeys(SCOPE, SELF),
+      { offline: false },
+    );
+    const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+    server.wraps.push({
+      scope_id: SCOPE,
+      member_user_id: wrap.userId,
+      wrapped_dek: base64(wrap.wrappedDek),
+      key_epoch: 0,
+    });
+    // The invitee has our identity here, to keep this short.
+    const proof = teamKeys.answerInvite(SCOPE, MEMBER, invite.secretKey, 0);
+    server.proofs.push({
+      scope_id: SCOPE,
+      key_epoch: 0,
+      user_id: MEMBER,
+      maker: wrap.userId,
+      public_key: base64(keystore.getAccountIdentity().publicKey),
+      proof: base64(proof),
+    });
+    expect(await reconcile()).toEqual({ wrapped: 0 }); // we're no admin
+    addMember(SCOPE, SELF, "admin");
+    db().query("DELETE FROM scope_members WHERE user_id = ?").run(MEMBER);
+    expect(await reconcile()).toEqual({ wrapped: 0 });
+    expect(given()).toEqual([]);
+    addMember(SCOPE, MEMBER, "editor");
+    expect(await reconcile()).toEqual({ wrapped: 1 });
+    expect(given()).toHaveLength(1);
+    // The link is used up, and the team's key vouches from now on.
+    expect(server.wraps.some((w) => w.member_user_id === wrap.userId)).toBe(
+      false,
+    );
+    expect(
+      server.proofs.filter((p) => p.user_id === MEMBER).map((p) => p.maker),
+    ).toEqual(["team"]);
+  });
+
+  test("a confirmed teammate gets each new key, once", async () => {
+    addMember(SCOPE, SELF, "admin");
+    addMember(SCOPE, MEMBER, "editor");
+    await holdTeamKey(SCOPE, SELF);
+    teamKeys.confirmKey(SCOPE, MEMBER, teammate.publicKey);
+    expect(await reconcile()).toEqual({ wrapped: 1 });
+    expect(await reconcile()).toEqual({ wrapped: 0 });
+    await holdTeamKey(SCOPE, SELF, 1);
+    expect(await reconcile()).toEqual({ wrapped: 1 });
+    expect(given().map((r) => r.key_epoch)).toEqual([0, 1]);
+  });
+
+  test("someone who left needs a new link", async () => {
+    addMember(SCOPE, SELF, "admin");
+    await holdTeamKey(SCOPE, SELF);
+    teamKeys.confirmKey(SCOPE, MEMBER, teammate.publicKey);
+    await reconcile(); // not in the member list any more
+    addMember(SCOPE, MEMBER, "editor"); // the server puts them back
+    expect(await reconcile()).toEqual({ wrapped: 0 });
+    expect(given()).toEqual([]);
+  });
+
+  test("passes on no key from the server, and gives out none it can't vouch for", async () => {
+    addMember(SCOPE, SELF, "admin");
+    addMember(SCOPE, MEMBER, "editor");
+    await holdTeamKey(SCOPE, SELF);
+    teamKeys.confirmKey(SCOPE, MEMBER, teammate.publicKey);
+    keystore.putWrappedScopeKey(
+      SCOPE,
+      SELF,
+      await crypto.wrapDekForMember(
+        keystore.getAccountIdentity().publicKey,
+        crypto.generateDek(),
+      ),
+      1,
+      1,
+    );
+    expect(await reconcile()).toEqual({ wrapped: 0 });
+  });
+
+  test("one teammate's failure does not hold up the others", async () => {
+    addMember(SCOPE, SELF, "admin");
+    addMember(SCOPE, MEMBER, "editor");
+    addMember(SCOPE, "aa-broken", "editor");
+    await holdTeamKey(SCOPE, SELF);
+    teamKeys.confirmKey(SCOPE, "aa-broken", new Uint8Array(1));
+    teamKeys.confirmKey(SCOPE, MEMBER, teammate.publicKey);
+    expect(await reconcile()).toEqual({ wrapped: 1 });
   });
 });
 
@@ -2835,7 +2885,7 @@ describe("encryption key store — C-3 (#825)", () => {
   test("push base64-encodes BLOB columns for the wire (never a raw Buffer)", async () => {
     syncData.enableSync("basic");
     keystore.setPassphrase("pw", { params: { t: 1, m: 256, p: 1 } });
-    await keystore.getScopeKey(SCOPE, SCOPE);
+    await keystore.getScopeKey(SCOPE);
     await pushOnce(makeClient() as never);
 
     const escrow = tableRows("account_escrow")[0];
@@ -2851,7 +2901,7 @@ describe("encryption key store — C-3 (#825)", () => {
     syncData.enableSync("basic");
     // device 1
     const id1 = keystore.getAccountIdentity();
-    const dek1 = await keystore.getScopeKey(SCOPE, SCOPE);
+    const dek1 = await keystore.getScopeKey(SCOPE);
     keystore.setPassphrase("hunter2", { params: { t: 1, m: 256, p: 1 } });
     await pushOnce(makeClient() as never);
 
@@ -2875,14 +2925,14 @@ describe("encryption key store — C-3 (#825)", () => {
         Buffer.from(id1.secretKey),
       ),
     ).toBe(true);
-    const dek2 = await keystore.getScopeKey(SCOPE, SCOPE);
+    const dek2 = await keystore.getScopeKey(SCOPE);
     expect(Buffer.from(dek2).equals(Buffer.from(dek1))).toBe(true);
   });
 
   test("account_escrow / scope_keys advance their push cursors (never wedge the prune floor)", async () => {
     syncData.enableSync("basic");
     keystore.setPassphrase("pw", { params: { t: 1, m: 256, p: 1 } });
-    await keystore.getScopeKey(SCOPE, SCOPE);
+    await keystore.getScopeKey(SCOPE);
     const r = await pushOnce(makeClient() as never);
     expect(r.pushed).toBeGreaterThan(0);
     // The push consumed both tables' outbox entries by advancing their per-table
@@ -2895,7 +2945,7 @@ describe("encryption key store — C-3 (#825)", () => {
   test("re-pushing a scope_keys wrap already on the remote advances (insertOnly 23505 = synced, not a wedge)", async () => {
     syncData.enableSync("basic");
     keystore.setPassphrase("pw", { params: { t: 1, m: 256, p: 1 } });
-    await keystore.getScopeKey(SCOPE, SCOPE);
+    await keystore.getScopeKey(SCOPE);
     await pushOnce(makeClient() as never); // the wrap lands on the remote
     expect(tableRows("scope_keys")).toHaveLength(1);
 
@@ -3233,7 +3283,7 @@ describe("knowledge wire encryption — C-4 (#825)", () => {
 
   async function enableEncryption() {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SCOPE, SCOPE);
+    await keystore.getScopeKey(SCOPE);
   }
 
   // Wipe local knowledge (+ derived) and reset its pull cursor to simulate a device
@@ -3447,7 +3497,7 @@ describe("projects identity sync — #1246", () => {
   const FAST = { t: 1, m: 256, p: 1 };
   async function enableEncryption() {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SCOPE, SCOPE);
+    await keystore.getScopeKey(SCOPE);
   }
   function insertProjectRow(id: string, gitRemote: string | null) {
     db()
@@ -3838,8 +3888,8 @@ describe("knowledge team-scope pull decrypt — E-5-F2 (#827)", () => {
 
   test("a team-scoped ciphertext row decrypts with the TEAM DEK on pull", async () => {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SELF, SELF); // personal DEK
-    await keystore.getScopeKey(TEAM, SELF, { mint: true }); // hold a wrap for the TEAM DEK
+    await keystore.getScopeKey(SELF); // personal DEK
+    await holdTeamKey(TEAM, SELF); // hold a wrap for the TEAM DEK
     bindTeamProject("/tmp/lore-f2team");
     const id = ltm.create({
       projectPath: "/tmp/lore-f2team",
@@ -3865,10 +3915,10 @@ describe("knowledge team-scope pull decrypt — E-5-F2 (#827)", () => {
     expect(r.conflicts).toBe(0);
   });
 
-  test("a team row this device holds NO wrap for defers (cursor frozen, never stored as ciphertext)", async () => {
+  test("a team row without a key is skipped, holds up nothing, and arrives with the key", async () => {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SELF, SELF);
-    await keystore.getScopeKey(TEAM, SELF, { mint: true });
+    await keystore.getScopeKey(SELF);
+    await holdTeamKey(TEAM, SELF);
     bindTeamProject("/tmp/lore-f2team2");
     const id = ltm.create({
       projectPath: "/tmp/lore-f2team2",
@@ -3881,25 +3931,111 @@ describe("knowledge team-scope pull decrypt — E-5-F2 (#827)", () => {
     syncData.enableSync("basic");
     await pushOnce(makeClient() as never);
 
-    // Simulate a non-wrapped device: wipe local knowledge AND the TEAM key material.
+    const personal = ltm.create({
+      projectPath: "/tmp/lore-f2team2",
+      category: "pattern",
+      title: "Mine",
+      content: "my own",
+      scope: "project",
+    });
+    await pushOnce(makeClient() as never);
+
+    // A device without the TEAM key.
     resetLocalKnowledge();
+    const wrap = db()
+      .query(`SELECT * FROM scope_keys WHERE scope_id = '${TEAM}'`)
+      .get() as { wrapped_dek: Uint8Array };
     db().exec(`DELETE FROM scope_keys WHERE scope_id = '${TEAM}'`);
-    keystore.lock();
-    keystore.unlockWithPassphrase("pw"); // unlocked, but no TEAM wrap
 
     await pullOnce(makeClient() as never);
-    expect(currentContent(id)).toBeNull(); // deferred — never stored as ciphertext
-    expect(getKV("sync.pull.knowledge")).toBe("0|"); // cursor frozen → re-pulls when wrapped
+    expect(currentContent(id)).toBeNull(); // never stored as ciphertext
+    expect(currentContent(personal)).toBe("my own");
+    expect(teamsWaitingForKey()).toEqual([TEAM]);
+
+    keystore.putWrappedScopeKey(TEAM, SELF, wrap.wrapped_dek, 0, 1);
+    await pullOnce(makeClient() as never);
+    expect(currentContent(id)).toBe("team secret");
+    expect(teamsWaitingForKey()).toEqual([]);
+  });
+
+  test("two teams' keys from the same moment both arrive, also in separate pulls", async () => {
+    keystore.setPassphrase("pw", { params: FAST });
+    await keystore.getScopeKey(SELF);
+    const id = keystore.getAccountIdentity();
+    const keyRow = async (scope_id: string) => {
+      const [wrap] = (
+        await teamKeys.prepareTeamKey(scope_id, 0, new Map(), [
+          { userId: SELF, publicKey: id.publicKey },
+        ])
+      ).wraps;
+      return {
+        scope_id,
+        member_user_id: SELF,
+        wrapped_dek: Buffer.from(wrap.wrappedDek).toString("base64"),
+        key_epoch: 0,
+        updated_at: "2030-01-01T00:00:00Z",
+      };
+    };
+    const sealing = async (team: string) =>
+      (await teamKeys.loadTeamKeys(team, SELF)).sealingEpoch;
+    const first = await keyRow("team-1");
+    remote.set("scope_keys", [first]);
+    await pullOnce(makeClient() as never);
+    expect(await sealing("team-1")).toBe(0);
+    remote.set("scope_keys", [first, await keyRow("team-2")]);
+    await pullOnce(makeClient() as never);
+    expect(await sealing("team-2")).toBe(0);
+  });
+
+  test("nothing goes to a team whose newest key isn't confirmed; the rest does, and it later", async () => {
+    keystore.setPassphrase("pw", { params: FAST });
+    await keystore.getScopeKey(SELF);
+    await holdTeamKey(TEAM, SELF);
+    bindTeamProject("/tmp/lore-f2team3");
+    const create = (title: string) =>
+      ltm.create({
+        projectPath: "/tmp/lore-f2team3",
+        category: "pattern",
+        title,
+        content: title,
+        scope: "project",
+      });
+    const shared = create("for the team");
+    expect(ltm.approveForTeam(shared)).toBe(true);
+    const own = create("only for me");
+    // The server plants a newer key.
+    keystore.putWrappedScopeKey(
+      TEAM,
+      SELF,
+      await crypto.wrapDekForMember(
+        keystore.getAccountIdentity().publicKey,
+        crypto.generateDek(),
+      ),
+      1,
+      1,
+    );
+    syncData.enableSync("basic");
+    const uploaded = () => tableRows("knowledge").map((r) => r.id);
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await pushOnce(makeClient() as never);
+      expect(uploaded()).toContain(own);
+      expect(uploaded()).not.toContain(shared);
+    }
+    // A teammate's key is confirmed, or an admin replaced it.
+    await holdTeamKey(TEAM, SELF, 2);
+    await pushOnce(makeClient() as never);
+    expect(uploaded()).toContain(shared);
+    const queued = syncData.maxOutboxSeq();
+    await pushOnce(makeClient() as never);
+    expect(syncData.maxOutboxSeq()).toBe(queued); // nothing put off any more
   });
 
   test("decrypts rotated-team content sealed at epoch >= 1 (per-member epoch enumeration)", async () => {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SELF, SELF);
-    await keystore.getScopeKey(TEAM, SELF, { mint: true }); // team epoch 0
+    await keystore.getScopeKey(SELF);
+    await holdTeamKey(TEAM, SELF); // team epoch 0
     // Rotate the team key to epoch 1 (re-wrapped to us) — simulates a post-rotation member device.
-    await keystore.rotateScopeKey(TEAM, 1, [
-      { userId: SELF, publicKey: keystore.getAccountIdentity().publicKey },
-    ]);
+    await holdTeamKey(TEAM, SELF, 1);
     bindTeamProject("/tmp/lore-f2rot");
     const id = ltm.create({
       projectPath: "/tmp/lore-f2rot",
@@ -3913,9 +4049,7 @@ describe("knowledge team-scope pull decrypt — E-5-F2 (#827)", () => {
     syncData.enableSync("basic");
     await pushOnce(makeClient() as never);
     const row = tableRows("knowledge").find((r) => r.id === id) as RemoteRow;
-    // The producer seals at the CURRENT (highest) epoch = 1, which proves ctxForScope enumerated
-    // OUR member wraps [0,1] via scopeKeyEpochs(scope, me). The buggy single-arg form returns [] for
-    // a team scope → collapses to epoch 0 → this assertion (and rotated-team decrypt) would fail.
+    // The producer seals at the CURRENT (highest) epoch = 1.
     expect(
       crypto.parseHeader(Buffer.from(String(row.content), "base64")).keyEpoch,
     ).toBe(1);

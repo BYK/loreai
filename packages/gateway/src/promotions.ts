@@ -392,7 +392,11 @@ async function getPreview(
     entry,
     team: policy.team,
     policy: policy.policy,
-    eligibility: eligibility(candidate, remote, ctx !== null),
+    eligibility: eligibility(
+      candidate,
+      remote,
+      ctx !== null && ctx.currentEpoch !== null,
+    ),
     previous_team_version: previous,
     pending_request: pendingRequest,
     remote,
@@ -411,7 +415,11 @@ async function proposeCandidate(
     keystore.encryptionState() === "on"
       ? await resolver.ctxForScope(candidate.scopeId)
       : null;
-  const eligibilityResult = eligibility(candidate, access.remote, ctx !== null);
+  const eligibilityResult = eligibility(
+    candidate,
+    access.remote,
+    ctx !== null && ctx.currentEpoch !== null,
+  );
   if (!eligibilityResult.promotable) {
     const reason = eligibilityResult.reason;
     if (reason === "remote_unavailable") {

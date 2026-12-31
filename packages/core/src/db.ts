@@ -4181,6 +4181,7 @@ function installSyncCapture(database: Database) {
   // scope_keys is keyed by (member_user_id, key_epoch) — one wrap per member PER epoch since
   // rotation (E-4c-3), so the outbox row_id is composite (member_user_id ⟳ char(31) ⟳ key_epoch),
   // matching idColumns. INSERT + UPDATE (set/rotate the wrapping); no DELETE (v1).
+  // Personal keys only: the row_id has no scope, and team keys are pushed directly.
   sql += `
     CREATE TEMP TRIGGER IF NOT EXISTS account_escrow_outbox_ins
     AFTER INSERT ON account_escrow WHEN (${gate})
@@ -4195,13 +4196,13 @@ function installSyncCapture(database: Database) {
       VALUES ('account_escrow', new.id, 'upsert', ${ts}, lore_current_tenant());
     END;
     CREATE TEMP TRIGGER IF NOT EXISTS scope_keys_outbox_ins
-    AFTER INSERT ON scope_keys WHEN (${gate})
+    AFTER INSERT ON scope_keys WHEN (${gate} AND new.scope_id = new.member_user_id)
     BEGIN
       INSERT INTO sync_outbox (table_name, row_id, op, changed_at, tenant_id)
       VALUES ('scope_keys', new.member_user_id || char(31) || new.key_epoch, 'upsert', ${ts}, lore_current_tenant());
     END;
     CREATE TEMP TRIGGER IF NOT EXISTS scope_keys_outbox_upd
-    AFTER UPDATE ON scope_keys WHEN (${gate})
+    AFTER UPDATE ON scope_keys WHEN (${gate} AND new.scope_id = new.member_user_id)
     BEGIN
       INSERT INTO sync_outbox (table_name, row_id, op, changed_at, tenant_id)
       VALUES ('scope_keys', new.member_user_id || char(31) || new.key_epoch, 'upsert', ${ts}, lore_current_tenant());

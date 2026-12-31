@@ -29,15 +29,14 @@ vi.mock("../src/team", () => ({
     null,
   createTeamInvite: vi.fn(),
   acceptTeamInvite: vi.fn(),
+  replaceTeamKey: vi.fn(),
+  membersWithoutKey: vi.fn(),
   claimOrgDomain: vi.fn(),
   requestDomainJoin: vi.fn(),
   listDomainJoinRequests: vi.fn(),
   approveDomainJoin: vi.fn(),
   rejectDomainJoin: vi.fn(),
   discoverGitHubContributors: vi.fn(),
-  sendInviteEmail: vi.fn(),
-  // Pure predicate — use the real implementation so --email routing behaves in tests.
-  isEmailAddress: (s: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s.trim()),
   // Pure dedupe helper — real impl so the discover --invite path yields the expected people.
   distinctContributors: (
     repos: Array<{ contributors: Array<{ login: string }> }>,
@@ -103,6 +102,7 @@ beforeEach(() => {
     { userId: "u", role: "viewer" },
   ]);
   vi.mocked(team.teamMemberProfiles).mockResolvedValue([]);
+  vi.mocked(team.membersWithoutKey).mockResolvedValue([]);
   vi.mocked(promotions.listPromotionRequestsService).mockResolvedValue({
     ok: true,
     value: { remote: "ok", requests: [], complete: true },
@@ -220,10 +220,11 @@ describe("members", () => {
         email: null,
       },
     ]);
+    vi.mocked(team.membersWithoutKey).mockResolvedValue(["u2"]);
     await run("members", "s1");
     expect(vi.mocked(team.teamMembers)).toHaveBeenCalledWith(FAKE_CLIENT, "s1");
     expect(logs.join("\n")).toContain("Jordan  admin");
-    expect(logs.join("\n")).toContain("@pat  viewer");
+    expect(logs.join("\n")).toContain("@pat  viewer  (needs an invite link)");
     expect(logs.join("\n")).not.toContain("u1");
     expect(logs.join("\n")).not.toContain("u2");
   });
@@ -272,7 +273,7 @@ describe("add", () => {
     expect(logs.join("\n")).toMatch(/shared the team key/);
   });
 
-  it("warns when the member has not published a key yet", async () => {
+  it("says that the member needs a link before they can read anything", async () => {
     vi.mocked(team.addTeamMember).mockResolvedValue({ wrapped: false });
     await run("add", "s", "u", "viewer");
     expect(vi.mocked(team.addTeamMember)).toHaveBeenCalledWith(
@@ -281,7 +282,7 @@ describe("add", () => {
       "u",
       "viewer",
     );
-    expect(logs.join("\n")).toMatch(/have not published an encryption key/);
+    expect(logs.join("\n")).toContain("lore team invite s <name>");
   });
 });
 
@@ -315,7 +316,7 @@ describe("remove", () => {
     expect(logs.join("\n")).not.toMatch(/Warning/);
   });
 
-  it("warns about members that lost access (no published key)", async () => {
+  it("warns about members who can't read what comes next", async () => {
     vi.mocked(team.teamMemberProfiles).mockResolvedValue([
       {
         user_id: "user-target",
@@ -337,10 +338,10 @@ describe("remove", () => {
       unlinkedProjects: 0,
     });
     await run("remove", "s", "user-target");
-    expect(logs.join("\n")).toMatch(
-      /Warning: 2 member\(s\) had no published key/,
+    expect(logs.join("\n")).toContain(
+      "Without the new key: @pat, Former member.",
     );
-    expect(logs.join("\n")).toContain("@pat, Former member");
+    expect(logs.join("\n")).toContain("lore team invite s <name>");
     expect(logs.join("\n")).not.toContain("user-skipped");
     expect(logs.join("\n")).not.toContain("user-unknown");
   });
@@ -452,11 +453,6 @@ describe("invite (E-5-c)", () => {
   beforeEach(() => {
     db().exec("DELETE FROM scopes");
     db().exec("DELETE FROM scope_members");
-    // Default for sendInviteEmail — tests that expect a successful email overwrite this.
-    vi.mocked(team.sendInviteEmail).mockResolvedValue({
-      ok: false,
-      resolvedVia: null,
-    });
     // Two teams the caller (u1) admins — s-1 by id, "Rockets" by name (case-insensitive).
     db()
       .query(
@@ -494,7 +490,10 @@ describe("invite (E-5-c)", () => {
   });
 
   it("mints an invite (default editor) and prints the accept command", async () => {
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-abc");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-abc",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "s-1"], {});
     expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
       FAKE_CLIENT,
@@ -507,7 +506,10 @@ describe("invite (E-5-c)", () => {
   });
 
   it("resolves a team NAME (the UUID-bug fix)", async () => {
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-abc");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-abc",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "Rockets"], {});
     expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
       FAKE_CLIENT,
@@ -519,7 +521,10 @@ describe("invite (E-5-c)", () => {
   });
 
   it("resolves case-insensitively", async () => {
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-abc");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-abc",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "rockets"], {});
     expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
       FAKE_CLIENT,
@@ -531,7 +536,10 @@ describe("invite (E-5-c)", () => {
   });
 
   it("passes --role and --email through to the client", async () => {
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-xyz");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-xyz",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "s-2"], { role: "viewer", email: "a@b.dev" });
     expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
       FAKE_CLIENT,
@@ -544,12 +552,18 @@ describe("invite (E-5-c)", () => {
   });
 
   it("passes --offline through and warns the token carries a key", async () => {
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-abc.SECRET");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-abc.SECRET",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "s-3-not-real"], { offline: true });
     // No linked cwd, no matching scope → falls through to the helpful error, but we also verify
     // --offline doesn't accidentally short-circuit resolution. Use a real team here:
     vi.mocked(team.createTeamInvite).mockClear();
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-xyz.SECRET");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-xyz.SECRET",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "s-1"], { offline: true });
     expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
       FAKE_CLIENT,
@@ -558,14 +572,17 @@ describe("invite (E-5-c)", () => {
       undefined,
       { offline: true },
     );
-    expect(logs.join("\n")).toMatch(/one-time decryption key/i);
+    expect(logs.join("\n")).toMatch(/this token alone can decrypt/);
     expect(logs.join("\n")).toContain("lore team accept tok-xyz.SECRET");
   });
 
   it("linked-cwd fallback: `invite <githublogin>` from a linked cwd uses linked team + login as hint", async () => {
     const pid = ensureProject(PROJECT);
     setProjectScope(pid, "s-1");
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-friend");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-friend",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "MathurAditya724"], { project: PROJECT });
     expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
       FAKE_CLIENT,
@@ -579,13 +596,12 @@ describe("invite (E-5-c)", () => {
     expect(logs.join("\n")).toContain("lore team accept tok-friend");
   });
 
-  it("linked-cwd fallback + --email: --email wins as the hint and we email the link", async () => {
+  it("linked-cwd fallback + --email: --email wins as the hint, and nothing is emailed", async () => {
     const pid = ensureProject(PROJECT);
     setProjectScope(pid, "s-1");
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-link");
-    vi.mocked(team.sendInviteEmail).mockResolvedValue({
-      ok: true,
-      resolvedVia: "explicit_email",
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-link",
+      replacedKey: false,
     });
     await commandTeam(["invite", "MathurAditya724"], {
       project: PROJECT,
@@ -598,72 +614,29 @@ describe("invite (E-5-c)", () => {
       "mathur@example.com",
       { offline: false },
     );
-    expect(logs.join("\n")).toMatch(
-      /Emailed the join link.*mathur@example\.com/,
-    );
+    expect(logs.join("\n")).toMatch(/Lore doesn't email it/);
+    expect(vi.mocked(acquireGitHubProviderToken)).not.toHaveBeenCalled();
   });
 
-  it("`invite <githublogin>` with server-side email resolution prints the resolved-via label", async () => {
-    // Regression for the bare-invite UX: when admin types a GitHub login instead of an email,
-    // the CLI now hands off to the EF for server-side resolution. We mock sendInviteEmail to
-    // simulate a Lore-account lookup success — the printed message should reflect that.
-    const pid = ensureProject(PROJECT);
-    setProjectScope(pid, "s-1");
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-server");
-    vi.mocked(acquireGitHubProviderToken).mockResolvedValue({
-      client: FAKE_CLIENT,
-      providerToken: "gh-tok",
+  it("says who else needs a link when an old key was replaced", async () => {
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok",
+      replacedKey: true,
     });
-    vi.mocked(team.sendInviteEmail).mockResolvedValue({
-      ok: true,
-      resolvedVia: "lore_email",
-    });
-    await commandTeam(["invite", "MathurAditya724"], { project: PROJECT });
-    expect(vi.mocked(team.createTeamInvite)).toHaveBeenCalledWith(
-      FAKE_CLIENT,
-      "s-1",
-      "editor",
-      "MathurAditya724",
-      { offline: false },
-    );
-    // The CLI passed the github_login to the EF (NOT a real email); the EF resolved it server-side.
-    expect(vi.mocked(team.sendInviteEmail)).toHaveBeenCalledWith(
-      FAKE_CLIENT,
-      "tok-server",
-      "MathurAditya724",
-      { providerToken: "gh-tok" },
-    );
-    expect(logs.join("\n")).toMatch(
-      /Emailed the join link to the resolved address/,
-    );
-  });
-
-  it("`invite <githublogin>` with no email on file falls back to manual share", async () => {
-    // Mirror of above but the EF returns ok:false (no email on file, no public email). The invite
-    // is still created — the CLI just prints the manual-share message instead of the email one.
-    const pid = ensureProject(PROJECT);
-    setProjectScope(pid, "s-1");
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-server-fail");
-    vi.mocked(acquireGitHubProviderToken).mockResolvedValue({
-      client: FAKE_CLIENT,
-      providerToken: "gh-tok",
-    });
-    vi.mocked(team.sendInviteEmail).mockResolvedValue({
-      ok: false,
-      resolvedVia: null,
-    });
-    await commandTeam(["invite", "MathurAditya724"], { project: PROJECT });
-    expect(logs.join("\n")).toMatch(
-      /No email on file to send — share the link manually below/,
-    );
-    expect(logs.join("\n")).toContain("lore team accept tok-server-fail");
+    vi.mocked(team.membersWithoutKey).mockResolvedValue(["u-2"]);
+    await commandTeam(["invite", "s-1", "ada"], {});
+    expect(logs.join("\n")).toMatch(/has been replaced/);
+    expect(logs.join("\n")).toMatch(/Without the new key: u-2|Former member/);
   });
 
   it("explicit two-positional: `invite <team> <who>` uses both, no linked-cwd fallback", async () => {
     const pid = ensureProject(PROJECT);
     // Project is linked to Docs (s-2); the explicit s-1 + invitee pair MUST bypass the fallback.
     setProjectScope(pid, "s-2");
-    vi.mocked(team.createTeamInvite).mockResolvedValue("tok-exp");
+    vi.mocked(team.createTeamInvite).mockResolvedValue({
+      token: "tok-exp",
+      replacedKey: false,
+    });
     await commandTeam(["invite", "s-1", "MathurAditya724"], {
       project: PROJECT,
     });
@@ -703,17 +676,54 @@ describe("accept (E-5-c)", () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it("redeems the token and reports the joined scope + role", async () => {
-    vi.mocked(team.acceptTeamInvite).mockResolvedValue({
-      scopeId: "s-9",
-      role: "editor",
+  it.each([
+    ["ready", /You can read the team's memory now/],
+    ["waiting", /once an admin's Lore has synced/],
+    ["none", /Ask the admin to update Lore/],
+  ] as const)(
+    "redeems the token and says what comes next: %s",
+    async (keys, next) => {
+      vi.mocked(team.acceptTeamInvite).mockResolvedValue({
+        scopeId: "s-9",
+        role: "editor",
+        keys,
+      });
+      await run("accept", "tok-abc");
+      expect(vi.mocked(team.acceptTeamInvite)).toHaveBeenCalledWith(
+        FAKE_CLIENT,
+        "tok-abc",
+      );
+      expect(logs.join("\n")).toMatch(/Joined team scope s-9 as editor/);
+      expect(logs.join("\n")).toMatch(next);
+    },
+  );
+});
+
+describe("rotate-key", () => {
+  beforeEach(() => {
+    vi.mocked(team.listTeams).mockResolvedValue([
+      { scopeId: "s-1", name: "Rockets", role: "admin" },
+    ]);
+  });
+
+  it("replaces the key and says who needs a link", async () => {
+    vi.mocked(team.replaceTeamKey).mockResolvedValue({
+      keyEpoch: 3,
+      recipients: ["u-1"],
+      withoutKey: ["u-2"],
     });
-    await run("accept", "tok-abc");
-    expect(vi.mocked(team.acceptTeamInvite)).toHaveBeenCalledWith(
-      FAKE_CLIENT,
-      "tok-abc",
-    );
-    expect(logs.join("\n")).toMatch(/Joined team scope s-9 as editor/);
+    await run("rotate-key", "rockets");
+    expect(logs.join("\n")).toMatch(/epoch 3, shared with 1 teammate/);
+    expect(logs.join("\n")).toContain("lore team invite s-1 <name>");
+  });
+
+  it("fails on an unknown team, and needs unlocked encryption", async () => {
+    await run("rotate-key", "nope");
+    expect(errs.join("\n")).toMatch(/Team not found: nope/);
+    vi.spyOn(keystore, "encryptionState").mockReturnValue("locked");
+    await run("rotate-key", "s-1");
+    expect(errs.join("\n")).toMatch(/encryption unlocked/);
+    expect(vi.mocked(team.replaceTeamKey)).not.toHaveBeenCalled();
   });
 });
 
@@ -1141,7 +1151,6 @@ describe("discover --invite (E-5-d-2)", () => {
       client: FAKE_CLIENT,
       providerToken: "gho_x",
     });
-    // EF now does the mint+email server-side; the gateway just receives an `invited` report.
     vi.mocked(team.discoverGitHubContributors).mockResolvedValue({
       repos: [
         {
@@ -1159,34 +1168,19 @@ describe("discover --invite (E-5-d-2)", () => {
       invited: {
         scopeId: "s9",
         role: "editor",
-        total: 2,
-        emailed: 0,
-        noEmail: 2,
-        overCap: 0,
-        results: [
-          {
-            login: "alice",
-            status: "no_email",
-            resolvedVia: null,
-            token: "tok-alice",
-          },
-          {
-            login: "bob",
-            status: "no_email",
-            resolvedVia: null,
-            token: "tok-bob",
-          },
+        links: [
+          { login: "alice", token: "tok-alice" },
+          { login: "bob", token: "tok-bob" },
         ],
+        overCap: 3,
       },
-    } as never);
+    });
   });
 
   it("mints ONE invite per distinct contributor and prints accept links", async () => {
     await commandTeam(["discover", "--invite", "Rockets"], {
       invite: "Rockets",
     });
-    // EF does the minting — gateway never calls createTeamInvite. The gateway passes invite_to_scope
-    // + role to the EF so admins introspect their own (no-loop) request once.
     expect(vi.mocked(team.discoverGitHubContributors)).toHaveBeenCalledWith(
       FAKE_CLIENT,
       "gho_x",
@@ -1194,9 +1188,9 @@ describe("discover --invite (E-5-d-2)", () => {
       { scopeId: "s9", role: "editor" },
     );
     const out = logs.join("\n");
-    // The only-token-not-emailed ones get printed for manual share.
     expect(out).toMatch(/lore team accept tok-alice/);
     expect(out).toMatch(/lore team accept tok-bob/);
+    expect(out).toMatch(/skipped 3 \(over cap\)/);
   });
 
   it("honors --role viewer", async () => {
@@ -1234,6 +1228,14 @@ describe("discover --invite (E-5-d-2)", () => {
   });
 
   it("without --invite, only lists (no invites minted)", async () => {
+    vi.mocked(team.discoverGitHubContributors).mockResolvedValue({
+      repos: [
+        {
+          repo: "o/a",
+          contributors: [{ login: "alice", githubId: 1, onLore: true }],
+        },
+      ],
+    });
     await commandTeam(["discover"], {});
     // The 3rd arg is `repos` — undefined when no explicit positional AND no git remote in cwd;
     // some test CWDs DO have a remote, in which case it's a one-element array. Accept either.
@@ -1248,25 +1250,14 @@ describe("discover --invite (E-5-d-2)", () => {
     expect(logs.join("\n")).toMatch(/already on Lore/);
   });
 
-  it("with --invite but repos have no contributors: mints nothing, says so (no confusing '0 contributors')", async () => {
+  it("with --invite but repos have no contributors: says so", async () => {
     vi.mocked(team.discoverGitHubContributors).mockResolvedValue({
       repos: [{ repo: "o/empty", contributors: [] }],
-      invited: {
-        scopeId: "s9",
-        role: "editor",
-        total: 0,
-        emailed: 0,
-        noEmail: 0,
-        overCap: 0,
-        results: [],
-      },
-    } as never);
+      invited: { scopeId: "s9", role: "editor", links: [], overCap: 0 },
+    });
     await commandTeam(["discover", "--invite", "Rockets"], {
       invite: "Rockets",
     });
-    const out = logs.join("\n");
-    // total=0 means no contributors at all — surfaced as the same "No accessible repos" line, no
-    // misleading "emailed 0 / no-email 0" tally.
-    expect(out).not.toMatch(/emailed/);
+    expect(logs.join("\n")).toMatch(/Nobody to invite/);
   });
 });

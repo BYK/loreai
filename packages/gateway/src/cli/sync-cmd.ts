@@ -12,7 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
-import { keystore, syncData, getKV } from "@loreai/core";
+import { db, keystore, syncData, getKV, teamKeys } from "@loreai/core";
 import type { SyncProgressFn } from "../sync";
 import { discardSyncConflict, keepSyncConflictLocal } from "../sync-conflicts";
 
@@ -430,7 +430,10 @@ async function cmdStatus(): Promise<void> {
           : "off (not set up)"
     }`,
   );
-  if (user?.user_id) printPersonalKeyWarnings(user.user_id);
+  if (user?.user_id) {
+    printPersonalKeyWarnings(user.user_id);
+    await printTeamKeyWarnings(user.user_id);
+  }
 
   if (enabled) {
     // Pending = distinct (table,row_id) with an outbox seq beyond that table's
@@ -443,6 +446,44 @@ async function cmdStatus(): Promise<void> {
       }
     }
     console.log(`Pending local changes: ${seen.size}`);
+  }
+}
+
+/** Teams this device can't fully use, or whose key should be replaced. */
+async function printTeamKeyWarnings(userId: string): Promise<void> {
+  if (keystore.encryptionState() !== "on") return;
+  const teams = db()
+    .query(
+      `SELECT sm.scope_id AS id, sm.role, s.name FROM scope_members sm
+         JOIN scopes s ON s.id = sm.scope_id AND s.kind = 'team'
+        WHERE sm.user_id = ? ORDER BY s.name`,
+    )
+    .all(userId) as { id: string; role: string; name: string | null }[];
+  const { teamsWaitingForKey } = await import("../sync");
+  const waiting = teamsWaitingForKey();
+  for (const { id, role, name } of teams) {
+    const keys = await teamKeys.loadTeamKeys(id, userId);
+    const label = `\n⚠ Team "${name ?? id}": `;
+    if (keys.sealingEpoch === null)
+      console.log(
+        `${label}this device doesn't have the team's current key, so it uploads nothing to the team.\n` +
+          (teamKeys.awaitsInviteKeys(id)
+            ? "  You used an invite link. The key comes once an admin's Lore has synced."
+            : "  Ask an admin for an invite link and open it with `lore team accept <token>`."),
+      );
+    else if (waiting.includes(id))
+      console.log(`${label}some entries can't be read on this device.`);
+    if (
+      role === "admin" &&
+      keys.vouchingEpoch === null &&
+      keys.sealingEpoch !== null
+    )
+      console.log(
+        `${label}its key is from an older version of Lore, and the sync server may know it.\n` +
+          "  Once your teammates have updated Lore, send each of them a link with\n" +
+          "  `lore team invite <team> <name>`. The first one replaces the key. Without teammates,\n" +
+          "  run `lore team rotate-key <team>`.",
+      );
   }
 }
 
