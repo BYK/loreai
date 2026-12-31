@@ -2294,6 +2294,8 @@ describe.skipIf(gate())(
       "create_team",
       "add_scope_member",
       "remove_scope_member_rotating",
+      "replace_scope_key",
+      "put_team_key_wrap",
       "set_scope_role",
     ];
     const RLS_HELPERS = [

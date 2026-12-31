@@ -115,7 +115,7 @@ test.describe("FOLK-03 team and conflict surfaces", () => {
             expires_in_days: 14,
             token: "e2e-invite-token",
             accept_command: "lore team accept e2e-invite-token",
-            emailed: false,
+            replaced_key: false,
           },
         },
       }),
@@ -504,7 +504,7 @@ test.describe("FOLK-03 team and conflict surfaces", () => {
             expires_in_days: 14,
             token: "offline-invite-token",
             accept_command: "lore team accept offline-invite-token",
-            emailed: false,
+            replaced_key: false,
           },
         },
       });
@@ -513,7 +513,7 @@ test.describe("FOLK-03 team and conflict surfaces", () => {
       expect(route.request().url()).not.toContain("join-token");
       expect(route.request().postDataJSON()).toEqual({ token: "join-token" });
       return route.fulfill({
-        json: { joined: { scope_id: "team-1", role: "editor" } },
+        json: { joined: { scope_id: "team-1", role: "editor", keys: "ready" } },
       });
     });
     await page.route("**/api/v1/teams/team-1/members", async (route) => {
@@ -561,11 +561,8 @@ test.describe("FOLK-03 team and conflict surfaces", () => {
           invited: {
             scopeId: "team-1",
             role: "editor",
-            total: 1,
-            emailed: 1,
-            noEmail: 0,
+            links: [{ login: "ada", token: "ada-token" }],
             overCap: 0,
-            results: [],
           },
         },
       });
@@ -625,9 +622,7 @@ test.describe("FOLK-03 team and conflict surfaces", () => {
     await page.getByRole("checkbox", { name: /@ada/ }).check();
     await page.getByRole("button", { name: "Invite selected" }).click();
     await expect(
-      page.getByText("Invitation attempted for 1 selected contributor(s).", {
-        exact: true,
-      }),
+      page.getByText("lore team accept ada-token", { exact: true }),
     ).toBeVisible();
     expect(discoveries).toBe(2);
 
@@ -974,7 +969,7 @@ for (const theme of ["light", "dark"] as const) {
       if (width < 768) expect(actionBox.height).toBeGreaterThanOrEqual(44);
       await page.goto("/ui/team?section=invitations");
       await expect(
-        page.getByLabel("Invite email", { exact: true }),
+        page.getByLabel("Invite role", { exact: true }),
       ).toBeVisible();
       const size = await page
         .locator("main")
@@ -982,16 +977,6 @@ for (const theme of ["light", "dark"] as const) {
       expect
         .soft(size.scroll, `team page at ${width}px`)
         .toBeLessThanOrEqual(size.client + 1);
-      const email = (await page
-        .getByLabel("Invite email", { exact: true })
-        .boundingBox())!;
-      const mainBox = (await page.locator("main").boundingBox())!;
-      expect
-        .soft(email.width, "invite email remains readable")
-        .toBeGreaterThanOrEqual(140);
-      expect
-        .soft(email.x + email.width, "invite email stays inside its card")
-        .toBeLessThanOrEqual(mainBox.x + mainBox.width - 32);
       await expect(page.getByTestId("team-offline-invite")).toHaveCSS(
         "accent-color",
         await themeColor(page, `--color-amber-${theme === "dark" ? 400 : 700}`),

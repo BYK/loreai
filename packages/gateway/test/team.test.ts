@@ -1,11 +1,11 @@
 /**
  * Unit coverage for the `lore team` orchestration (E-4c-4, #827). Runs WITHOUT Docker (the Tier-2
  * end-to-end lives in team.integration.test.ts): a lightweight mock `SupabaseClient` (rpc + select)
- * plus the REAL keystore against the test SQLite exercises every branch — RPC error paths, the
- * group-wrap with/without a published key, and the remove→rotate→re-wrap flow (self via the local
- * key; a keyless remaining member skipped).
+ * plus the REAL keystore against the test SQLite exercises every branch — RPC error paths, who gets
+ * the team's keys (confirmed teammates only), and the remove→rotate→re-wrap flow.
  */
 import {
+  crypto,
   db,
   ensureProject,
   keystore,
@@ -13,6 +13,7 @@ import {
   setKV,
   setProjectScope,
   syncData,
+  teamKeys,
 } from "@loreai/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -24,15 +25,14 @@ let currentUser: { user_id: string } | null = { user_id: SELF };
 vi.mock("../src/supabase", () => ({
   getCurrentUser: () => Promise.resolve(currentUser),
 }));
-// pushOnce is a no-op spy — the wrap writes are asserted directly against the local scope_keys.
-// publishIdentityPub + pullOnce are no-op spies too (acceptTeamInvite calls them post-join).
+// No-op spies: only what team.ts calls.
 vi.mock("../src/sync", () => ({
-  pushOnce: vi.fn().mockResolvedValue({ pushed: 0 }),
   publishIdentityPub: vi.fn().mockResolvedValue(undefined),
   pullOnce: vi.fn().mockResolvedValue({ pulled: 0 }),
+  refreshRegistryMirror: vi.fn().mockResolvedValue(undefined),
 }));
 
-import { publishIdentityPub, pullOnce, pushOnce } from "../src/sync";
+import { publishIdentityPub, pullOnce } from "../src/sync";
 import {
   acceptTeamInvite,
   addTeamMember,
@@ -40,28 +40,29 @@ import {
   claimOrgDomain,
   createTeam,
   createTeamInvite,
+  discoverGitHubContributors,
   distinctContributors,
   identityLabel,
   listTeams,
+  membersWithoutKey,
   rejectDomainJoin,
   removeTeamMember,
+  replaceTeamKey,
   requestDomainJoin,
   setTeamRole,
   teamMembers,
   teamMemberProfiles,
   TeamRpcError,
 } from "../src/team";
+import { fakeTeamServer } from "./helpers/team-server";
 
 interface ClientOpts {
   scopeId?: string;
   newEpoch?: number;
   epoch?: number | (() => number);
-  pub?: string | null; // identity_pub public_key returned for any user
-  pubFor?: (userId: string) => string | null; // per-user override
   members?: { user_id: string; role: string }[]; // scope_members rows
   listRows?: Record<string, unknown>[]; // listTeams embed rows
   membersErr?: { message: string; code?: string };
-  identityErr?: { message: string; code?: string };
   rpc?: (
     name: string,
     params: Record<string, unknown>,
@@ -72,90 +73,56 @@ interface ClientOpts {
 }
 
 function makeClient(opts: ClientOpts = {}) {
-  const rpcCalls: { name: string; params: Record<string, unknown> }[] = [];
-  const queries: { table: string; columns: string; value: string }[] = [];
-  const client = {
-    rpcCalls,
-    queries,
-    rpc(name: string, params: Record<string, unknown>) {
-      rpcCalls.push({ name, params });
+  const epoch = () =>
+    typeof opts.epoch === "function" ? opts.epoch() : (opts.epoch ?? 0);
+  const server = fakeTeamServer({
+    rpc(name, params) {
       const override = opts.rpc?.(name, params);
-      if (override) return Promise.resolve(override);
-      if (name === "create_team")
-        return Promise.resolve({
-          data: opts.scopeId ?? "scope-uuid",
-          error: null,
-        });
+      if (override) return override;
+      if (name === "create_team") return { data: opts.scopeId ?? "scope-uuid" };
       if (name === "remove_scope_member_rotating")
-        return Promise.resolve({
-          data:
-            opts.newEpoch ??
-            (typeof opts.epoch === "function"
-              ? opts.epoch()
-              : (opts.epoch ?? 0) + 1),
-          error: null,
-        });
-      return Promise.resolve({ data: null, error: null });
+        return { data: opts.newEpoch ?? epoch() + 1 };
+      return null;
     },
-    from(table: string) {
-      return {
-        select(cols: string) {
-          return {
-            eq(_col: string, val: string) {
-              queries.push({ table, columns: cols, value: val });
-              if (table === "identity_pub") {
-                return {
-                  maybeSingle() {
-                    if (opts.identityErr)
-                      return Promise.resolve({
-                        data: null,
-                        error: opts.identityErr,
-                      });
-                    const pub = opts.pubFor ? opts.pubFor(val) : opts.pub;
-                    return Promise.resolve({
-                      data: pub ? { public_key: pub } : null,
-                      error: null,
-                    });
-                  },
-                };
-              }
-              if (table === "scopes" && cols === "key_epoch") {
-                return {
-                  maybeSingle() {
-                    const epoch =
-                      typeof opts.epoch === "function"
-                        ? opts.epoch()
-                        : (opts.epoch ?? 0);
-                    return Promise.resolve({
-                      data: { key_epoch: epoch },
-                      error: null,
-                    });
-                  },
-                };
-              }
-              // scope_members — awaited directly
-              if (opts.membersErr)
-                return Promise.resolve({ data: null, error: opts.membersErr });
-              if (cols.includes("scopes"))
-                return Promise.resolve({
-                  data: opts.listRows ?? [],
-                  error: null,
-                });
-              return Promise.resolve({ data: opts.members ?? [], error: null });
-            },
-          };
-        },
-      };
+    tables: {
+      scopes: () => ({ data: { key_epoch: epoch() } }),
+      scope_members: () =>
+        opts.membersErr
+          ? { error: opts.membersErr }
+          : { data: opts.listRows ?? opts.members ?? [] },
     },
-  };
-  return client as unknown as import("@supabase/supabase-js").SupabaseClient & {
-    rpcCalls: { name: string; params: Record<string, unknown> }[];
-    queries: { table: string; columns: string; value: string }[];
-  };
+  });
+  server.userId = SELF;
+  return Object.assign(server.client, {
+    rpcCalls: server.rpcCalls,
+    queries: server.queries,
+    inserted: server.wraps,
+    proofs: server.proofs,
+    /** What a function was last called with. */
+    called: (name: string) =>
+      server.rpcCalls.findLast((call) => call.name === name)?.params,
+  });
 }
 
 const FAST = { t: 1, m: 256, p: 1 } as const;
-let selfPubB64: string;
+const teammate = crypto.generateIdentityKeypair();
+const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+
+/** Opens what a teammate got, as their device would after confirming us. */
+function openAs(
+  person: typeof teammate,
+  row: { wrapped_dek: string } | undefined,
+  scopeId: string,
+  memberUserId: string,
+  keyEpoch: number,
+): Promise<Map<number, Uint8Array>> {
+  return crypto.unwrapTeamKeys(
+    person.secretKey,
+    keystore.getAccountIdentity().publicKey,
+    new Uint8Array(Buffer.from(row?.wrapped_dek ?? "", "base64")),
+    { scopeId, memberUserId, keyEpoch },
+  );
+}
 
 function wraps(scopeId: string): { member: string; epoch: number }[] {
   return (
@@ -171,20 +138,17 @@ beforeEach(() => {
   currentUser = { user_id: SELF };
   keystore.lock();
   db().exec(
-    "DELETE FROM account_identity; DELETE FROM account_escrow; DELETE FROM scope_keys",
+    "DELETE FROM account_identity; DELETE FROM account_escrow; DELETE FROM scope_keys;" +
+      " DELETE FROM kv_meta WHERE key LIKE 'sync.team%'",
   );
-  setKV("sync.enabled", "0"); // no capture noise; pushOnce is mocked anyway
+  setKV("sync.enabled", "0"); // no capture noise
   keystore.setPassphrase("pw", { params: FAST });
-  selfPubB64 = Buffer.from(keystore.getAccountIdentity().publicKey).toString(
-    "base64",
-  );
-  vi.mocked(pushOnce).mockClear();
   vi.mocked(publishIdentityPub).mockClear();
   vi.mocked(pullOnce).mockClear();
 });
 
 describe("createTeam", () => {
-  it("calls create_team, mints the DEK wrapped to self@0, pushes, returns the scope id", async () => {
+  it("calls create_team, publishes a first key wrapped to self@0, returns the scope id", async () => {
     const c = makeClient({ scopeId: "s-1" });
     const scope = await createTeam(c, "Rockets");
     expect(scope).toBe("s-1");
@@ -192,8 +156,14 @@ describe("createTeam", () => {
       name: "create_team",
       params: { p_name: "Rockets" },
     });
-    expect(vi.mocked(pushOnce)).toHaveBeenCalledOnce();
+    expect(c.inserted).toMatchObject([
+      { scope_id: "s-1", member_user_id: SELF, key_epoch: 0 },
+    ]);
     expect(wraps("s-1")).toEqual([{ member: SELF, epoch: 0 }]);
+    // and vouches for our own key, for teammates and our other devices
+    expect(c.proofs).toMatchObject([
+      { scope_id: "s-1", key_epoch: 0, user_id: SELF, maker: "team" },
+    ]);
   });
 
   it("throws on an RPC error", async () => {
@@ -206,44 +176,39 @@ describe("createTeam", () => {
 });
 
 describe("addTeamMember", () => {
-  it("adds + group-wraps the DEK to a member's published key", async () => {
-    const c = makeClient({ scopeId: "s-2", pub: selfPubB64 });
+  const members = [
+    { user_id: SELF, role: "admin" },
+    { user_id: MEMBER, role: "editor" },
+  ];
+
+  it("adds a member and gives them nothing until they opened a link", async () => {
+    const c = makeClient({ scopeId: "s-2", members });
     await createTeam(c, "T");
-    vi.mocked(pushOnce).mockClear();
-    const r = await addTeamMember(c, "s-2", MEMBER);
-    expect(r.wrapped).toBe(true);
-    expect(c.rpcCalls.at(-1)).toEqual({
-      name: "add_scope_member",
-      params: { p_scope: "s-2", p_user: MEMBER, p_role: "editor" },
+    expect((await addTeamMember(c, "s-2", MEMBER)).wrapped).toBe(false);
+    expect(c.called("add_scope_member")).toEqual({
+      p_scope: "s-2",
+      p_user: MEMBER,
+      p_role: "editor",
     });
-    expect(wraps("s-2")).toEqual([
-      { member: MEMBER, epoch: 0 },
-      { member: SELF, epoch: 0 },
-    ]);
-    expect(vi.mocked(pushOnce)).toHaveBeenCalledOnce();
+    expect(c.inserted.map((w) => w.member_user_id)).toEqual([SELF]);
+  });
+
+  it("gives the keys to someone whose key this device knows", async () => {
+    const c = makeClient({ scopeId: "s-2c", members });
+    await createTeam(c, "T");
+    teamKeys.confirmKey("s-2c", MEMBER, teammate.publicKey);
+    expect((await addTeamMember(c, "s-2c", MEMBER)).wrapped).toBe(true);
+    const row = c.inserted.find((w) => w.member_user_id === MEMBER);
+    expect([
+      ...(await openAs(teammate, row, "s-2c", MEMBER, 0)).keys(),
+    ]).toEqual([0]);
   });
 
   it("passes a non-default role through", async () => {
-    const c = makeClient({ scopeId: "s-2b", pub: selfPubB64 });
+    const c = makeClient({ scopeId: "s-2b", members });
     await createTeam(c, "T");
     await addTeamMember(c, "s-2b", MEMBER, "admin");
-    expect(c.rpcCalls.at(-1)?.params.p_role).toBe("admin");
-  });
-
-  it("returns wrapped:false and writes no wrap when the member has no published key", async () => {
-    const c = makeClient({ scopeId: "s-3", pub: null });
-    await createTeam(c, "T");
-    vi.mocked(pushOnce).mockClear();
-    const r = await addTeamMember(c, "s-3", MEMBER);
-    expect(r.wrapped).toBe(false);
-    expect(wraps("s-3")).toEqual([{ member: SELF, epoch: 0 }]); // only the creator
-    expect(vi.mocked(pushOnce)).not.toHaveBeenCalled();
-  });
-
-  it("treats an identity_pub read error as no key (wrapped:false)", async () => {
-    const c = makeClient({ scopeId: "s-3b", identityErr: { message: "rls" } });
-    await createTeam(c, "T");
-    expect((await addTeamMember(c, "s-3b", MEMBER)).wrapped).toBe(false);
+    expect(c.called("add_scope_member")?.p_role).toBe("admin");
   });
 
   it("throws on an add_scope_member RPC error", async () => {
@@ -256,6 +221,48 @@ describe("addTeamMember", () => {
     await expect(addTeamMember(c, "s", MEMBER)).rejects.toThrow(
       /add_scope_member: denied/,
     );
+  });
+});
+
+type SentWrap = { member_user_id: string; wrapped_dek: string };
+
+describe("replaceTeamKey", () => {
+  it("gives the new key to confirmed teammates who are still in the team", async () => {
+    const c = makeClient({
+      scopeId: "r-1",
+      members: [
+        { user_id: SELF, role: "admin" },
+        { user_id: "other", role: "editor" },
+        { user_id: MEMBER, role: "viewer" },
+      ],
+      rpc: (name) =>
+        name === "replace_scope_key" ? { data: 1, error: null } : null,
+    });
+    await createTeam(c, "T");
+    teamKeys.confirmKey("r-1", MEMBER, teammate.publicKey);
+    teamKeys.confirmKey("r-1", "left", teammate.publicKey);
+    expect(await replaceTeamKey(c, "r-1")).toEqual({
+      keyEpoch: 1,
+      recipients: [MEMBER],
+      withoutKey: ["other"],
+    });
+    const sent = c.called("replace_scope_key") as { p_wraps: SentWrap[] };
+    expect(sent).toMatchObject({ p_scope: "r-1", p_expected_epoch: 0 });
+    expect(sent.p_wraps.map((w) => w.member_user_id)).toEqual([SELF, MEMBER]);
+    // Vouched for under the new key, so that other admins know them too.
+    expect(
+      c.proofs.filter((p) => p.key_epoch === 1).map((p) => p.user_id),
+    ).toEqual([SELF, MEMBER]);
+  });
+
+  it("refuses a key number the team already had", async () => {
+    const c = makeClient({
+      scopeId: "r-2",
+      members: [{ user_id: SELF, role: "admin" }],
+    });
+    await createTeam(c, "T");
+    await replaceTeamKey(c, "r-2");
+    await expect(replaceTeamKey(c, "r-2")).rejects.toThrow(/key count/);
   });
 });
 
@@ -281,7 +288,7 @@ describe("removeTeamMember", () => {
     expect(
       c.rpcCalls.filter((x) => x.name === "remove_scope_member_rotating"),
     ).toHaveLength(1);
-    expect(c.rpcCalls[1]?.params).toMatchObject({
+    expect(c.called("remove_scope_member_rotating")).toMatchObject({
       p_scope: "s-4",
       p_user: MEMBER,
       p_expected_epoch: 0,
@@ -299,7 +306,7 @@ describe("removeTeamMember", () => {
     ]);
   });
 
-  it("skips a remaining member that has no published key (self still re-wrapped via local key)", async () => {
+  it("gives an unconfirmed remaining member no key, only word that there is a new one", async () => {
     const c = makeClient({
       scopeId: "s-5",
       newEpoch: 1,
@@ -309,10 +316,13 @@ describe("removeTeamMember", () => {
         { user_id: "other", role: "editor" },
         { user_id: MEMBER, role: "viewer" },
       ],
-      pubFor: (uid) => (uid === "other" ? null : selfPubB64),
     });
     await createTeam(c, "T");
     const r = await removeTeamMember(c, "s-5", MEMBER);
+    expect(c.called("remove_scope_member_rotating")?.p_wraps).toContainEqual({
+      member_user_id: "other",
+      wrapped_dek: Buffer.from(teamKeys.NO_KEY_YET).toString("base64"),
+    });
     expect(r.newEpoch).toBe(1);
     expect(r.rewrapped).toBe(1); // only self
     expect(r.skipped).toEqual(["other"]);
@@ -327,13 +337,13 @@ describe("removeTeamMember", () => {
         { user_id: "broken-key", role: "editor" },
         { user_id: MEMBER, role: "viewer" },
       ],
-      pubFor: (uid) =>
-        uid === "other" ? selfPubB64 : uid === "broken-key" ? "AA==" : null,
     });
     await createTeam(c, "T");
-    await expect(removeTeamMember(c, "s-wrap-failure", MEMBER)).rejects.toThrow(
-      "recipient pubkey must be 32 bytes",
-    );
+    teamKeys.confirmKey("s-wrap-failure", "other", teammate.publicKey);
+    teamKeys.confirmKey("s-wrap-failure", "broken-key", new Uint8Array(1));
+    await expect(
+      removeTeamMember(c, "s-wrap-failure", MEMBER),
+    ).rejects.toThrow();
     expect(
       c.rpcCalls.some((call) => call.name === "remove_scope_member_rotating"),
     ).toBe(false);
@@ -373,7 +383,6 @@ describe("removeTeamMember", () => {
         { user_id: "other", role: "editor" },
         { user_id: MEMBER, role: "viewer" },
       ],
-      pubFor: (uid) => (uid === "other" ? selfPubB64 : null),
       rpc: (name, params) => {
         if (name !== "remove_scope_member_rotating") return null;
         attempts++;
@@ -392,7 +401,12 @@ describe("removeTeamMember", () => {
       },
     });
     await createTeam(c, "T");
+    teamKeys.confirmKey("s-retry", "other", teammate.publicKey);
+    teamKeys.confirmKey("s-retry", MEMBER, teammate.publicKey);
     const result = await removeTeamMember(c, "s-retry", MEMBER);
+    expect(teamKeys.confirmedTeammates("s-retry")).toMatchObject([
+      { userId: "other", given: 2 }, // and the removed one is forgotten
+    ]);
     expect(result.newEpoch).toBe(2);
     expect(attempts).toBe(2);
     expect(
@@ -403,11 +417,7 @@ describe("removeTeamMember", () => {
     expect(
       c.queries.filter((query) => query.table === "scope_members"),
     ).toHaveLength(2);
-    expect(
-      c.queries.filter((query) => query.table === "identity_pub"),
-    ).toHaveLength(2);
     expect(wraps("s-retry")).toEqual([
-      { member: "other", epoch: 2 },
       { member: SELF, epoch: 0 },
       { member: SELF, epoch: 2 },
     ]);
@@ -422,7 +432,6 @@ describe("removeTeamMember", () => {
         { user_id: "other", role: "editor" },
         { user_id: MEMBER, role: "viewer" },
       ],
-      pubFor: (uid) => (uid === "other" ? selfPubB64 : null),
       rpc: (name) => {
         if (name !== "remove_scope_member_rotating") return null;
         attempts++;
@@ -475,8 +484,8 @@ describe("removeTeamMember", () => {
     });
     await createTeam(c, "T");
     const persist = vi
-      .spyOn(keystore, "persistScopeKeyRotation")
-      .mockImplementation(() => {
+      .spyOn(teamKeys, "storeTeamKey")
+      .mockImplementation(async () => {
         throw new Error("simulated process crash after server commit");
       });
     await expect(removeTeamMember(c, "s-crash", MEMBER)).rejects.toThrow(
@@ -495,7 +504,7 @@ describe("removeTeamMember", () => {
       updated_at: new Date().toISOString(),
     });
     expect(wraps("s-crash")).toContainEqual({ member: SELF, epoch: 1 });
-    expect((await keystore.getScopeKey("s-crash", SELF)).byteLength).toBe(32);
+    expect((await teamKeys.loadTeamKeys("s-crash", SELF)).sealingEpoch).toBe(1);
   });
 
   it("rejects self-removal by a non-admin without changing local scope", async () => {
@@ -528,9 +537,12 @@ describe("removeTeamMember", () => {
         { user_id: "other-admin", role: "admin" },
         { user_id: "editor", role: "editor" },
       ],
-      pubFor: (uid) => (uid === SELF ? null : selfPubB64),
     });
     await createTeam(c, "T");
+    await expect(removeTeamMember(c, "s-leave", SELF)).rejects.toThrow(
+      /another admin has to open an invite link/,
+    );
+    teamKeys.confirmKey("s-leave", "other-admin", teammate.publicKey);
     const projects = [
       ensureProject("/test/team-leave-project"),
       ensureProject("/test/team-leave-project-two"),
@@ -539,23 +551,26 @@ describe("removeTeamMember", () => {
     const receipt = await removeTeamMember(c, "s-leave", SELF, "admin");
     expect(receipt).toMatchObject({
       unlinkedProjects: 2,
-      rewrapped: 2,
+      rewrapped: 1,
+      skipped: ["editor"],
       newEpoch: 1,
     });
     expect(projects.map(projectScope)).toEqual([null, null]);
     expect(wraps("s-leave")).toEqual([{ member: SELF, epoch: 0 }]);
-    expect(c.rpcCalls[1]?.params.p_wraps).toEqual(
+    expect(c.called("remove_scope_member_rotating")?.p_wraps).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ member_user_id: "other-admin" }),
         expect.objectContaining({ member_user_id: "editor" }),
       ]),
     );
-    expect(c.rpcCalls[1]?.params.p_wraps).toEqual(
+    expect(c.called("remove_scope_member_rotating")?.p_wraps).toEqual(
       expect.not.arrayContaining([
         expect.objectContaining({ member_user_id: SELF }),
       ]),
     );
-    expect(c.rpcCalls[1]?.params.p_expected_role).toBe("admin");
+    expect(c.called("remove_scope_member_rotating")?.p_expected_role).toBe(
+      "admin",
+    );
   });
 });
 
@@ -694,122 +709,251 @@ describe("listTeams", () => {
   });
 });
 
+/** A client whose server hands out this invite. */
+const inviteClient = (scopeId: string, members?: ClientOpts["members"]) => {
+  let epoch = 0;
+  return makeClient({
+    scopeId,
+    members: members ?? [{ user_id: SELF, role: "admin" }],
+    epoch: () => epoch,
+    rpc: (name) => {
+      if (name === "create_scope_invite") return { data: "cap123" };
+      if (name === "replace_scope_key") return { data: ++epoch };
+      return null;
+    },
+  });
+};
+
+const secretOf = (token: string) =>
+  new Uint8Array(Buffer.from(token.split(".")[1], "base64url"));
+
 describe("createTeamInvite", () => {
-  it("calls create_scope_invite with scope/role/hint and returns the token", async () => {
-    const c = makeClient({
-      rpc: (name) =>
-        name === "create_scope_invite"
-          ? { data: "tok-123", error: null }
-          : null,
+  it("puts a secret in the token that the server gets to see only sealed", async () => {
+    const c = inviteClient("i-1");
+    await createTeam(c, "T");
+    const { token, replacedKey } = await createTeamInvite(
+      c,
+      "i-1",
+      "viewer",
+      "ada",
+    );
+    expect(token).toMatch(/^cap123\.[\w-]{43}$/);
+    expect(replacedKey).toBe(false);
+    expect(c.called("create_scope_invite")).toEqual({
+      p_scope: "i-1",
+      p_role: "viewer",
+      p_hint: "ada",
+      p_eph_pub: null,
     });
-    const token = await createTeamInvite(c, "s-1", "viewer", "a@b.dev");
-    expect(token).toBe("tok-123");
-    expect(c.rpcCalls).toContainEqual({
-      name: "create_scope_invite",
-      params: {
-        p_scope: "s-1",
-        p_role: "viewer",
-        p_hint: "a@b.dev",
-        p_eph_pub: null,
-      },
+    const pub = b64(crypto.identityPublicKey(secretOf(token)));
+    expect(c.inserted.at(-1)).toMatchObject({
+      member_user_id: `eph:${pub}`,
+      key_epoch: 0,
     });
+    const seen = JSON.stringify([c.rpcCalls, c.inserted, c.proofs]);
+    for (const form of ["base64url", "base64", "hex"] as const)
+      expect(seen).not.toContain(Buffer.from(secretOf(token)).toString(form));
   });
 
   it("defaults role to editor and hint to null", async () => {
-    const c = makeClient({
-      rpc: (name) =>
-        name === "create_scope_invite" ? { data: "t", error: null } : null,
-    });
-    await createTeamInvite(c, "s-1");
-    expect(c.rpcCalls[0]).toEqual({
-      name: "create_scope_invite",
-      params: {
-        p_scope: "s-1",
-        p_role: "editor",
-        p_hint: null,
-        p_eph_pub: null,
-      },
+    const c = inviteClient("i-2");
+    await createTeam(c, "T");
+    await createTeamInvite(c, "i-2");
+    expect(c.called("create_scope_invite")).toMatchObject({
+      p_role: "editor",
+      p_hint: null,
     });
   });
 
-  it("throws on an RPC error (e.g. non-admin / personal scope)", async () => {
+  it("stores nothing for an invite that the server refused", async () => {
     const c = makeClient({
+      scopeId: "i-3",
       rpc: (name) =>
         name === "create_scope_invite"
-          ? {
-              data: null,
-              error: { message: "only a scope admin may create invites" },
-            }
+          ? { error: { message: "only a scope admin may create invites" } }
           : null,
     });
-    await expect(createTeamInvite(c, "s-1")).rejects.toThrow(
+    await createTeam(c, "T");
+    await expect(createTeamInvite(c, "i-3")).rejects.toThrow(
       /create_scope_invite: only a scope admin/,
     );
+    expect(c.inserted).toHaveLength(1);
   });
 
-  it("offline: mints an eph wrap, appends the secret to the token, sends eph_pub", async () => {
-    const scope = "scope-off";
-    const c = makeClient({
-      rpc: (name) =>
-        name === "create_scope_invite" ? { data: "cap123", error: null } : null,
-    });
-    await keystore.getScopeKey(scope, SELF); // creator holds the team DEK@0
-    const token = await createTeamInvite(c, scope, "editor", undefined, {
+  it("offline: wraps the keys to the token", async () => {
+    const c = inviteClient("i-4");
+    await createTeam(c, "T");
+    const { token } = await createTeamInvite(c, "i-4", "editor", undefined, {
       offline: true,
     });
-    // Token = <capability>.<base64url(ephSecret)>
-    expect(token.startsWith("cap123.")).toBe(true);
-    expect(token.split(".")[1]).toMatch(/^[A-Za-z0-9_-]+$/);
-    // The RPC received the ephemeral PUBLIC key (base64).
-    const call = c.rpcCalls.find((r) => r.name === "create_scope_invite");
-    expect(typeof call?.params.p_eph_pub).toBe("string");
-    // An eph: scope_keys row was minted locally and the eph push fired.
-    expect(wraps(scope).some((w) => w.member.startsWith("eph:"))).toBe(true);
-    expect(vi.mocked(pushOnce)).toHaveBeenCalled();
+    const publicKey = crypto.identityPublicKey(secretOf(token));
+    expect(c.called("create_scope_invite")?.p_eph_pub).toBe(b64(publicKey));
+    const row = c.inserted.at(-1);
+    const keys = await crypto.unwrapTeamKeys(
+      secretOf(token),
+      publicKey,
+      new Uint8Array(Buffer.from(row?.wrapped_dek ?? "", "base64")),
+      { scopeId: "i-4", memberUserId: `eph:${b64(publicKey)}`, keyEpoch: 0 },
+    );
+    expect([...keys.keys()]).toEqual([0]);
+  });
+
+  it("makes none without the team's current key", async () => {
+    const c = makeClient();
+    await expect(createTeamInvite(c, "no-key")).rejects.toThrow(
+      /doesn't have the team's current key/,
+    );
+    expect(c.rpcCalls).toEqual([]);
+  });
+
+  it("first replaces a key from before keys had to be confirmed, once", async () => {
+    const c = inviteClient("i-5", [
+      { user_id: SELF, role: "admin" },
+      { user_id: MEMBER, role: "editor" },
+    ]);
+    const old = crypto.generateDek();
+    keystore.putWrappedScopeKey(
+      "i-5",
+      SELF,
+      await crypto.wrapDekForMember(
+        keystore.getAccountIdentity().publicKey,
+        old,
+      ),
+      0,
+      1,
+    );
+    await teamKeys.adoptExistingTeamKeys();
+    expect(await membersWithoutKey(c, "i-5")).toEqual([]); // nothing to do yet
+
+    expect((await createTeamInvite(c, "i-5")).replacedKey).toBe(true);
+    const keys = await teamKeys.loadTeamKeys("i-5", SELF);
+    expect(keys).toMatchObject({ sealingEpoch: 1, vouchingEpoch: 1 });
+    expect(keys.trusted.get(0)).toEqual(old); // what was shared stays readable
+    expect(await membersWithoutKey(c, "i-5")).toEqual([MEMBER]);
+    expect((await createTeamInvite(c, "i-5")).replacedKey).toBe(false);
   });
 });
 
 describe("acceptTeamInvite", () => {
-  it("redeems the token, publishes identity, pulls, and returns scope+role", async () => {
-    const c = makeClient({
-      rpc: (name) =>
-        name === "accept_scope_invite"
-          ? {
-              data: [
-                { out_scope_id: "s-9", out_role: "editor", out_eph_pub: null },
-              ],
-              error: null,
-            }
-          : null,
+  const joined = (scopeId: string, extra: Record<string, unknown> = {}) => ({
+    data: [
+      {
+        out_scope_id: scopeId,
+        out_role: "editor",
+        out_eph_pub: null,
+        ...extra,
+      },
+    ],
+  });
+  /** Become someone else, on a device that knows nothing yet. */
+  function freshAccount(userId: string) {
+    currentUser = { user_id: userId };
+    keystore.lock();
+    db().exec(
+      "DELETE FROM account_identity; DELETE FROM account_escrow; DELETE FROM scope_keys;" +
+        " DELETE FROM kv_meta WHERE key LIKE 'sync.team%'",
+    );
+    keystore.setPassphrase("pw", { params: FAST });
+  }
+
+  /** The admin's team and invite, on a server that both sides use. */
+  async function invited(scopeId: string, offline = false) {
+    let ephPub: unknown = null;
+    const server = fakeTeamServer({
+      rpc(name, params) {
+        if (name === "create_team") return { data: scopeId };
+        if (name === "create_scope_invite") {
+          ephPub = params.p_eph_pub;
+          return { data: "cap123" };
+        }
+        if (name === "accept_scope_invite")
+          return joined(scopeId, { out_eph_pub: ephPub });
+        return null;
+      },
+      tables: {
+        scope_members: () => ({
+          data: [
+            { user_id: SELF, role: "admin" },
+            { user_id: MEMBER, role: "editor" },
+          ],
+        }),
+      },
     });
-    const res = await acceptTeamInvite(c, "tok-xyz");
-    expect(res).toEqual({ scopeId: "s-9", role: "editor" });
-    expect(c.rpcCalls[0]).toEqual({
+    server.userId = SELF;
+    await createTeam(server.client, "T");
+    const { token } = await createTeamInvite(
+      server.client,
+      scopeId,
+      "editor",
+      undefined,
+      { offline },
+    );
+    const dek = (await teamKeys.loadTeamKeys(scopeId, SELF)).trusted.get(0);
+    server.rpcCalls.length = 0;
+    return { server, token, dek };
+  }
+
+  it("proves our key with the token's secret, which it keeps to itself", async () => {
+    const { server, token } = await invited("a-1");
+    freshAccount(MEMBER);
+    server.userId = MEMBER;
+    expect(await acceptTeamInvite(server.client, token)).toEqual({
+      scopeId: "a-1",
+      role: "editor",
+      keys: "waiting",
+    });
+    expect(server.rpcCalls[0]).toEqual({
       name: "accept_scope_invite",
-      params: { p_token: "tok-xyz" },
+      params: { p_token: "cap123" },
     });
     expect(publishIdentityPub).toHaveBeenCalledTimes(1);
     expect(pullOnce).toHaveBeenCalledTimes(1);
+    const secret = secretOf(token);
+    expect(server.proofs.at(-1)).toMatchObject({
+      user_id: MEMBER,
+      maker: `eph:${b64(crypto.identityPublicKey(secret))}`,
+      public_key: b64(keystore.getAccountIdentity().publicKey),
+    });
+    const seen = JSON.stringify([server.rpcCalls, server.proofs]);
+    expect(seen).not.toContain(token.split(".")[1]);
+    expect(seen).not.toContain(b64(secret));
+    expect(teamKeys.awaitsInviteKeys("a-1")).toBe(true);
+  });
+
+  it("offline: takes the keys, vouches for itself and uses the token up", async () => {
+    const { server, token, dek } = await invited("a-2", true);
+    freshAccount(MEMBER);
+    server.userId = MEMBER;
+    expect((await acceptTeamInvite(server.client, token)).keys).toBe("ready");
+    const own = await teamKeys.loadTeamKeys("a-2", MEMBER);
+    expect(own.trusted.get(0)).toEqual(dek);
+    expect(teamKeys.confirmedTeammates("a-2")).toMatchObject([
+      { userId: SELF }, // vouched for with the team's key
+    ]);
+    expect(server.proofs.map((p) => p.user_id)).toEqual([SELF, MEMBER]);
+    expect(server.wraps.some((w) => w.member_user_id.startsWith("eph:"))).toBe(
+      false,
+    );
+    // A second link has nothing to add.
+    expect((await acceptTeamInvite(server.client, "cap9.x")).keys).toBe(
+      "ready",
+    );
+  });
+
+  it("joins with a link from an older version, but gets no keys by it", async () => {
+    const c = makeClient({
+      rpc: (name) => (name === "accept_scope_invite" ? joined("a-3") : null),
+    });
+    expect((await acceptTeamInvite(c, "tok-xyz")).keys).toBe("none");
+    expect(c.proofs).toEqual([]);
   });
 
   it("handles a single-object (non-array) RPC result shape", async () => {
     const c = makeClient({
       rpc: (name) =>
-        name === "accept_scope_invite"
-          ? {
-              data: {
-                out_scope_id: "s-7",
-                out_role: "viewer",
-                out_eph_pub: null,
-              },
-              error: null,
-            }
-          : null,
+        name === "accept_scope_invite" ? { data: joined("s-7").data[0] } : null,
     });
-    expect(await acceptTeamInvite(c, "t")).toEqual({
-      scopeId: "s-7",
-      role: "viewer",
-    });
+    expect(await acceptTeamInvite(c, "t")).toMatchObject({ scopeId: "s-7" });
   });
 
   it("throws on an RPC error (invalid/expired token)", async () => {
@@ -835,22 +979,52 @@ describe("acceptTeamInvite", () => {
     );
   });
 
-  it("throws when an offline token's secret has no matching server eph_pub (mismatch/corruption)", async () => {
+  it("says so when the server has nothing for the token", async () => {
     const c = makeClient({
-      rpc: (name) =>
-        name === "accept_scope_invite"
-          ? {
-              // Offline-shaped token (has a `.secret` suffix) but the server recorded no eph_pub.
-              data: [
-                { out_scope_id: "s-9", out_role: "editor", out_eph_pub: null },
-              ],
-              error: null,
-            }
-          : null,
+      rpc: (name) => (name === "accept_scope_invite" ? joined("s-9") : null),
     });
-    await expect(acceptTeamInvite(c, "cap123.SECRET")).rejects.toThrow(
-      /no matching ephemeral key/,
+    const secret = Buffer.from(teammate.secretKey).toString("base64url");
+    await expect(acceptTeamInvite(c, `cap123.${secret}`)).rejects.toThrow(
+      /invite's key was not found/,
     );
+  });
+});
+
+describe("discoverGitHubContributors", () => {
+  it("makes a link for each selected person here, not on the server", async () => {
+    const c = inviteClient("d-1");
+    await createTeam(c, "T");
+    const invoke = vi.fn().mockResolvedValue({
+      data: {
+        repos: ["a/x", "a/y"].map((repo) => ({
+          repo,
+          contributors: ["Ada", "bob"].map((login, i) => ({
+            login,
+            github_id: i,
+            on_lore: true,
+          })),
+        })),
+      },
+      error: null,
+    });
+    Object.assign(c, { functions: { invoke } });
+    const found = await discoverGitHubContributors(
+      c,
+      "gh-token",
+      ["a/x"],
+      { scopeId: "d-1", role: "viewer" },
+      ["ada"],
+    );
+    expect(invoke).toHaveBeenCalledWith("github-discover", {
+      body: { provider_token: "gh-token", repos: ["a/x"] },
+    });
+    expect(found?.invited).toEqual({
+      scopeId: "d-1",
+      role: "viewer",
+      links: [{ login: "Ada", token: expect.stringMatching(/^cap123\../) }],
+      overCap: 0,
+    });
+    expect(c.called("create_scope_invite")?.p_hint).toBe("Ada");
   });
 });
 

@@ -12,7 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
-import { keystore, syncData, getKV } from "@loreai/core";
+import { db, keystore, syncData, getKV, teamKeys } from "@loreai/core";
 import type { SyncProgressFn } from "../sync";
 import { discardSyncConflict, keepSyncConflictLocal } from "../sync-conflicts";
 
@@ -123,14 +123,7 @@ export async function cmdEnable(
     return;
   }
   const justEnabled = !syncData.isSyncEnabled();
-  if (justEnabled) {
-    syncData.enableSync(); // defaults to the current plan's SyncTier
-    console.log(
-      `Sync enabled for ${formatUser(user)}. Reconciling existing knowledge + entities…`,
-    );
-  } else {
-    console.log("Sync is already enabled.");
-  }
+  if (!justEnabled) console.log("Sync is already enabled.");
 
   // Arm encryption before any knowledge is pushed. Pull the key tables first so a fresh
   // device unlocks the existing account key rather than minting a second one, and only
@@ -166,23 +159,17 @@ export async function cmdEnable(
     return;
   }
 
-  // Eager-mint the per-scope DEK now that encryption is "on", so scope_keys is enqueued
-  // and ships with the FIRST push. Otherwise it's minted lazily during the first knowledge
-  // encrypt (getScopeKey inside encryptColumns) and its capture lands a cycle later — a
-  // window where a fresh device pulls the ciphertext without the key and mints a DIVERGENT
-  // DEK, which under 0012 first-write-wins can orphan the data (#1182).
-  // Guard on user_id (mirrors the resolver's fail-closed contract) and swallow a transient
-  // mint failure: it degrades to the pre-fix lazy mint rather than aborting a valid enable.
-  if (user.user_id) {
-    try {
-      await keystore.getScopeKey(user.user_id);
-    } catch (e) {
-      console.error(
-        `sync: could not pre-provision the encryption key (will mint on first push): ${(e as Error).message}`,
-      );
-    }
+  // Only now that encryption is on: the background scheduler syncs as soon as sync is
+  // enabled, and would upload plaintext while the user is still choosing a passphrase.
+  if (justEnabled) {
+    syncData.enableSync(); // defaults to the current plan's SyncTier
+    console.log(
+      `Sync enabled for ${formatUser(user)}. Reconciling existing knowledge + entities…`,
+    );
   }
 
+  // The first push makes the encryption key before it uploads any content
+  // (ensurePersonalScopeKey), so no device ever sees content without its key (#1182).
   await runSync("Performing initial sync…");
 }
 
@@ -443,6 +430,10 @@ async function cmdStatus(): Promise<void> {
           : "off (not set up)"
     }`,
   );
+  if (user?.user_id) {
+    printPersonalKeyWarnings(user.user_id);
+    await printTeamKeyWarnings(user.user_id);
+  }
 
   if (enabled) {
     // Pending = distinct (table,row_id) with an outbox seq beyond that table's
@@ -456,6 +447,65 @@ async function cmdStatus(): Promise<void> {
     }
     console.log(`Pending local changes: ${seen.size}`);
   }
+}
+
+/** Teams this device can't fully use, or whose key should be replaced. */
+async function printTeamKeyWarnings(userId: string): Promise<void> {
+  if (keystore.encryptionState() !== "on") return;
+  const teams = db()
+    .query(
+      `SELECT sm.scope_id AS id, sm.role, s.name FROM scope_members sm
+         JOIN scopes s ON s.id = sm.scope_id AND s.kind = 'team'
+        WHERE sm.user_id = ? ORDER BY s.name`,
+    )
+    .all(userId) as { id: string; role: string; name: string | null }[];
+  const { teamsWaitingForKey } = await import("../sync");
+  const waiting = teamsWaitingForKey();
+  for (const { id, role, name } of teams) {
+    const keys = await teamKeys.loadTeamKeys(id, userId);
+    const label = `\n⚠ Team "${name ?? id}": `;
+    if (keys.sealingEpoch === null)
+      console.log(
+        `${label}this device doesn't have the team's current key, so it uploads nothing to the team.\n` +
+          (teamKeys.awaitsInviteKeys(id)
+            ? "  You used an invite link. The key comes once an admin's Lore has synced."
+            : "  Ask an admin for an invite link and open it with `lore team accept <token>`."),
+      );
+    else if (waiting.includes(id))
+      console.log(`${label}some entries can't be read on this device.`);
+    if (
+      role === "admin" &&
+      keys.vouchingEpoch === null &&
+      keys.sealingEpoch !== null
+    )
+      console.log(
+        `${label}its key is from an older version of Lore, and the sync server may know it.\n` +
+          "  Once your teammates have updated Lore, send each of them a link with\n" +
+          "  `lore team invite <team> <name>`. The first one replaces the key. Without teammates,\n" +
+          "  run `lore team rotate-key <team>`.",
+      );
+  }
+}
+
+/** What to do if a version without the origin check let the personal key out. */
+function printPersonalKeyWarnings(userId: string): void {
+  const { sharedWith, foreignEpochs } = keystore.personalKeyWarnings(userId);
+  if (sharedWith.length === 0 && foreignEpochs.length === 0) return;
+  console.log(
+    "\n⚠ The sync server may have been able to read your personal data:",
+  );
+  if (sharedWith.length > 0)
+    console.log(
+      `  - this device shared the key with: ${sharedWith.join(", ")}`,
+    );
+  if (foreignEpochs.length > 0)
+    console.log(
+      `  - it supplied a key that none of your devices made (version ${foreignEpochs.join(", ")})`,
+    );
+  console.log(
+    "  New uploads don't use that key. Treat what you synced before updating Lore as\n" +
+      "  readable by the server, and change any passwords or tokens in it.\n",
+  );
 }
 
 async function cmdNow(): Promise<void> {

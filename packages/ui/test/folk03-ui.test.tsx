@@ -149,7 +149,7 @@ function clientWith(partial: Partial<ApiClient>): ApiClient {
       member: { user_id: userId, role, wrapped: true },
     }),
     acceptTeamInvite: async () => ({
-      joined: { scope_id: "team-1", role: "editor" },
+      joined: { scope_id: "team-1", role: "editor", keys: "ready" },
     }),
     getOrganizations: async () => ({ organizations: [] }),
     discoverTeamContributors: async () => ({ repos: [] }),
@@ -173,7 +173,7 @@ function clientWith(partial: Partial<ApiClient>): ApiClient {
         expires_in_days: 14,
         token: "invite-secret-token",
         accept_command: "lore team accept invite-secret-token",
-        emailed: false,
+        replaced_key: false,
       },
     }),
     setTeamMemberRole: async () => ({
@@ -1218,7 +1218,7 @@ describe("TeamPage", () => {
         expires_in_days: 14,
         token: "invite-secret-token",
         accept_command: "lore team accept invite-secret-token",
-        emailed: false,
+        replaced_key: false,
       },
     }));
     const removeTeamMember = vi.fn<ApiClient["removeTeamMember"]>(async () => ({
@@ -1829,6 +1829,41 @@ describe("TeamParityActions", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Join a team" }));
     expect(await screen.findByTestId("team-invite-token")).toHaveValue("");
+  });
+
+  it.each([
+    ["waiting", /after an admin's Lore has synced/],
+    ["none", /send you a new link/],
+  ] as const)("says what is missing after joining: %s", async (keys, text) => {
+    const onChanged = vi.fn();
+    mount(
+      () => (
+        <TeamParityActions
+          selectedTeamId=""
+          canManage={false}
+          hasTeams={false}
+          onChanged={onChanged}
+        />
+      ),
+      clientWith({
+        acceptTeamInvite: async () => ({
+          joined: { scope_id: "team-1", role: "editor", keys },
+        }),
+      }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Join a team" }));
+    const dialog = await screen.findByTestId("team-join-dialog");
+    fireEvent.input(screen.getByTestId("team-invite-token"), {
+      target: { value: "token" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Join team" }));
+    expect(await within(dialog).findByRole("status")).toHaveTextContent(text);
+    expect(onChanged).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.queryByTestId("team-join-dialog")).not.toBeInTheDocument(),
+    );
   });
 
   it("keeps Add by account ID errors in its open admin dialog", async () => {

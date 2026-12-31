@@ -40,7 +40,8 @@ export const teamInviteReceipt = type({
     expires_in_days: "14",
     token: "string",
     accept_command: "string",
-    emailed: "boolean",
+    /** The team's key was an old one and was replaced: everyone else needs an invite too. */
+    replaced_key: "boolean",
   },
 });
 
@@ -84,6 +85,7 @@ export const teamAcceptReceipt = type({
   joined: {
     scope_id: "string",
     role: "string",
+    keys: "'ready' | 'waiting' | 'none'",
   },
 });
 export type TeamAcceptReceipt = typeof teamAcceptReceipt.infer;
@@ -100,17 +102,8 @@ export const teamDiscoveryResult = type({
   invited: type({
     scopeId: "string",
     role: "'editor' | 'viewer'",
-    total: "number",
-    emailed: "number",
-    noEmail: "number",
+    links: type({ login: "string", token: "string" }).array(),
     overCap: "number",
-    results: type({
-      login: "string",
-      status:
-        "'emailed' | 'no_email' | 'forbidden' | 'invite_failed' | 'send_failed' | 'skipped'",
-      resolvedVia: "'lore_email' | 'github_public_email' | null",
-      token: "string | undefined",
-    }).array(),
   }).optional(),
 });
 export type TeamDiscoveryResult = typeof teamDiscoveryResult.infer;

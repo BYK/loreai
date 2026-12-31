@@ -317,23 +317,26 @@ describe("cmdEnable (C-4b activation)", () => {
     expect(syncOnceMock).toHaveBeenCalledTimes(1);
   });
 
-  it("eager-mints the scope DEK so scope_keys ships with the first push (#1182)", async () => {
-    await cmdEnable(prompts({ newPassphrase: vi.fn(async () => "pw") }));
-    expect(keystore.encryptionState()).toBe("on");
-    // The DEK row is minted at enable-time (not lazily during the first encrypt), so it
-    // exists locally AND is enqueued in the outbox before the sync push runs.
-    const rows = (
-      db().query("SELECT COUNT(*) n FROM scope_keys").get() as { n: number }
-    ).n;
-    expect(rows).toBe(1);
-    const queued = (
-      db()
-        .query(
-          "SELECT COUNT(*) n FROM sync_outbox WHERE table_name='scope_keys'",
-        )
-        .get() as { n: number }
-    ).n;
-    expect(queued).toBeGreaterThanOrEqual(1);
+  it("enables sync only after encryption is on, and still queues the escrow", async () => {
+    // The background scheduler runs in another process and syncs as soon as sync is
+    // enabled. Were that before the passphrase is set, it would upload plaintext.
+    let enabledWhilePrompting: boolean | undefined;
+    await cmdEnable(
+      prompts({
+        newPassphrase: vi.fn(async () => {
+          enabledWhilePrompting = syncData.isSyncEnabled();
+          return "pw";
+        }),
+      }),
+    );
+    expect(enabledWhilePrompting).toBe(false);
+    expect(syncData.isSyncEnabled()).toBe(true);
+    const queued = db()
+      .query(
+        "SELECT COUNT(*) n FROM sync_outbox WHERE table_name='account_escrow'",
+      )
+      .get() as { n: number };
+    expect(queued.n).toBeGreaterThanOrEqual(1);
   });
 
   it("refuses first-device setup when the escrow check is unreachable (clobber-safe)", async () => {

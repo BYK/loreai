@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, setTeamConfig } from "../src/db";
-import { keystore, syncData } from "../src/index";
+import { crypto, keystore, syncData } from "../src/index";
 
 // Light Argon2id params — escrow correctness is independent of the work factor.
 const FAST = { t: 1, m: 256, p: 1 };
@@ -77,7 +77,7 @@ describe("C-3 registry — encryption key-store tables", () => {
 
   it("a local key write enqueues an outbox entry keyed correctly", async () => {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SCOPE, SCOPE);
+    await keystore.getScopeKey(SCOPE);
     const escrow = syncData
       .readOutbox(0)
       .filter((e) => e.table_name === "account_escrow");
@@ -92,7 +92,7 @@ describe("C-3 registry — encryption key-store tables", () => {
 
   it("the captured scope_keys outbox row_id resolves back to its row (trigger ⇄ idColumns order)", async () => {
     keystore.setPassphrase("pw", { params: FAST });
-    await keystore.getScopeKey(SCOPE, SCOPE); // captures a scope_keys row
+    await keystore.getScopeKey(SCOPE); // captures a scope_keys row
     const sk = syncData
       .readOutbox(0)
       .filter((e) => e.table_name === "scope_keys");
@@ -152,7 +152,7 @@ describe("C-3 blob decode on apply", () => {
 
 describe("C-3 applyRemoteScopeKey", () => {
   it("reconstructs local scope_id from remote, decodes the wrapped DEK, invalidates cache", async () => {
-    const dek = await keystore.getScopeKey(SCOPE, SCOPE);
+    const dek = await keystore.getScopeKey(SCOPE);
     const local = db()
       .query("SELECT * FROM scope_keys WHERE member_user_id = ?")
       .get(SCOPE) as Record<string, unknown>;
@@ -168,10 +168,32 @@ describe("C-3 applyRemoteScopeKey", () => {
       .get(SCOPE) as Record<string, unknown>;
     expect(applied.scope_id).toBe(SCOPE); // reconstructed NOT-NULL local column
     // unwraps back to the same DEK, and no echo enqueue
-    expect(eq(await keystore.getScopeKey(SCOPE, SCOPE), dek)).toBe(true);
+    expect(eq(await keystore.getScopeKey(SCOPE), dek)).toBe(true);
     expect(
       syncData.readOutbox(0).filter((e) => e.table_name === "scope_keys"),
     ).toHaveLength(0);
+  });
+});
+
+describe("applyRemoteScopeKey — keys without proof of origin", () => {
+  it("cannot replace or outrank a personal key that this account made", async () => {
+    const dek = await keystore.getScopeKey(SCOPE);
+    const { publicKey } = keystore.getAccountIdentity();
+    for (const epoch of [0, 1]) {
+      const planted = await crypto.wrapDekForMember(
+        publicKey,
+        crypto.generateDek(),
+      );
+      syncData.applyRemoteScopeKey({
+        scope_id: SCOPE,
+        member_user_id: SCOPE,
+        wrapped_dek: Buffer.from(planted).toString("base64"),
+        key_epoch: epoch,
+        updated_at: new Date().toISOString(),
+      });
+      keystore.lock();
+      expect(eq(await keystore.getScopeKey(SCOPE), dek)).toBe(true);
+    }
   });
 });
 
@@ -179,7 +201,7 @@ describe("C-3 end-to-end — fresh device recovers identity + DEK via the pulled
   it("device-2 applies escrow + scope_keys, unlocks, and unwraps the SAME DEK", async () => {
     // device-1: identity + scope DEK + passphrase escrow
     const id1 = keystore.getAccountIdentity();
-    const dek1 = await keystore.getScopeKey(SCOPE, SCOPE);
+    const dek1 = await keystore.getScopeKey(SCOPE);
     keystore.setPassphrase("hunter2", { params: FAST });
 
     const escrowWire = toWire(
@@ -209,6 +231,6 @@ describe("C-3 end-to-end — fresh device recovers identity + DEK via the pulled
     expect(eq(keystore.getAccountIdentity().secretKey, id1.secretKey)).toBe(
       true,
     );
-    expect(eq(await keystore.getScopeKey(SCOPE, SCOPE), dek1)).toBe(true);
+    expect(eq(await keystore.getScopeKey(SCOPE), dek1)).toBe(true);
   });
 });

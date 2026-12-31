@@ -62,6 +62,12 @@ function tokenFromInviteInput(value: string): string | null {
   }
 }
 
+const JOINED_NOTES = {
+  waiting:
+    "You joined the team. Its shared entries appear here after an admin's Lore has synced and after that yours, usually within a few minutes.",
+  none: "You joined the team, but this invite was made by an older Lore and can't bring its shared entries. Ask an admin to update Lore and send you a new link.",
+};
+
 export const TeamParityActions: Component<Props> = (props) => {
   const ws = useWorkspace();
   const advancedControlsId = createUniqueId();
@@ -79,6 +85,8 @@ export const TeamParityActions: Component<Props> = (props) => {
   const [inviteToken, setInviteToken] = createSignal("");
   const [joinError, setJoinError] = createSignal("");
   const [joining, setJoining] = createSignal(false);
+  /** Joined, but the team's keys aren't here yet: what has to happen next. */
+  const [joinedNote, setJoinedNote] = createSignal("");
   const [addOpen, setAddOpen] = createSignal(false);
   const [accountId, setAccountId] = createSignal("");
   const [addRole, setAddRole] = createSignal<"admin" | "editor" | "viewer">(
@@ -167,8 +175,15 @@ export const TeamParityActions: Component<Props> = (props) => {
     setJoining(true);
     setJoinError("");
     try {
-      await ws.tracked(() => ws.client.acceptTeamInvite(token));
+      const { joined } = await ws.tracked(() =>
+        ws.client.acceptTeamInvite(token),
+      );
       if (!active) return;
+      if (joined.keys !== "ready") {
+        // The page changes with the first team, which would take the note away.
+        setJoinedNote(JOINED_NOTES[joined.keys]);
+        return;
+      }
       closeJoinDialog(false);
       props.onChanged();
     } catch (error) {
@@ -184,6 +199,8 @@ export const TeamParityActions: Component<Props> = (props) => {
     if (!open) {
       setInviteToken("");
       setJoinError("");
+      if (joinedNote()) props.onChanged();
+      setJoinedNote("");
     }
   };
 
@@ -342,6 +359,7 @@ export const TeamParityActions: Component<Props> = (props) => {
             if (props.disabled) return;
             setInviteToken("");
             setJoinError("");
+            setJoinedNote("");
             setJoinOpen(true);
           }}
         >
@@ -497,9 +515,19 @@ export const TeamParityActions: Component<Props> = (props) => {
                 </div>
                 <Show when={result().invited}>
                   <p class="text-sm text-muted" role="status">
-                    Invitation attempted for {result().invited?.total} selected
-                    contributor(s).
+                    Send each person their own command by chat or another
+                    private channel.
                   </p>
+                  <For each={result().invited?.links}>
+                    {(link) => (
+                      <div class="text-sm">
+                        <div>@{link.login}</div>
+                        <code class="block break-all rounded-md bg-bg p-3 text-xs">
+                          lore team accept {link.token}
+                        </code>
+                      </div>
+                    )}
+                  </For>
                 </Show>
               </div>
             )}
@@ -738,34 +766,50 @@ export const TeamParityActions: Component<Props> = (props) => {
               in the request body.
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={(event) => void joinTeam(event)}>
-            <TextField class="text-sm" value={inviteToken()} required>
-              <TextFieldLabel>Invitation token</TextFieldLabel>
-              <TextFieldInput
-                class="bg-surface"
-                onInput={(event) => setInviteToken(event.currentTarget.value)}
-                data-testid="team-invite-token"
-              />
-            </TextField>
-            <Show when={joinError()}>
-              <p class="mt-2 text-sm text-danger" role="alert">
-                {joinError()}
-              </p>
-            </Show>
-            <DialogFooter class="mt-4">
-              <Button
-                type="button"
-                variant="outline"
-                disabled={props.disabled || joining()}
-                onClick={() => closeJoinDialog(false)}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" disabled={props.disabled || joining()}>
-                {joining() ? "Joining…" : "Join team"}
-              </Button>
-            </DialogFooter>
-          </form>
+          <Show
+            when={!joinedNote()}
+            fallback={
+              <>
+                <p class="text-sm" role="status">
+                  {joinedNote()}
+                </p>
+                <DialogFooter class="mt-4">
+                  <Button type="button" onClick={() => closeJoinDialog(false)}>
+                    Done
+                  </Button>
+                </DialogFooter>
+              </>
+            }
+          >
+            <form onSubmit={(event) => void joinTeam(event)}>
+              <TextField class="text-sm" value={inviteToken()} required>
+                <TextFieldLabel>Invitation token</TextFieldLabel>
+                <TextFieldInput
+                  class="bg-surface"
+                  onInput={(event) => setInviteToken(event.currentTarget.value)}
+                  data-testid="team-invite-token"
+                />
+              </TextField>
+              <Show when={joinError()}>
+                <p class="mt-2 text-sm text-danger" role="alert">
+                  {joinError()}
+                </p>
+              </Show>
+              <DialogFooter class="mt-4">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={props.disabled || joining()}
+                  onClick={() => closeJoinDialog(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={props.disabled || joining()}>
+                  {joining() ? "Joining…" : "Join team"}
+                </Button>
+              </DialogFooter>
+            </form>
+          </Show>
         </DialogContent>
       </Dialog>
 

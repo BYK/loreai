@@ -952,7 +952,7 @@ describe("FOLK-03 API client", () => {
           expires_in_days: 14,
           token: "invite-token",
           accept_command: "lore team accept invite-token",
-          emailed: false,
+          replaced_key: false,
         },
       },
       { member: { user_id: "user-2", role: "editor" } },
@@ -1083,7 +1083,9 @@ describe("FOLK-03 API client", () => {
           });
         }
         if (url === "/api/v1/teams/accept") {
-          return json({ joined: { scope_id: "team-1", role: "editor" } });
+          return json({
+            joined: { scope_id: "team-1", role: "editor", keys: "ready" },
+          });
         }
         if (url === "/api/v1/teams/team-1/discover") {
           return json({ repos: [] });

@@ -18,6 +18,8 @@ export * as knowledgeEdit from "./knowledge-edit";
 export * as crypto from "./crypto";
 // Stateful, db-backed key store (C-2, #825): account identity, per-scope DEKs, escrow.
 export * as keystore from "./crypto/keystore";
+// Which team keys to trust, and whose keys have been confirmed.
+export * as teamKeys from "./crypto/team-keys";
 export * as references from "./references";
 export { isRemoteGatewayTarget } from "./remote-gateway";
 export {

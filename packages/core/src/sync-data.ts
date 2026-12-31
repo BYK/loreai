@@ -31,7 +31,8 @@ import {
   withSyncApplying,
   withTransaction,
 } from "./db";
-import { putWrappedScopeKey } from "./crypto/keystore";
+import { putWrappedScopeKey, holdsOwnScopeKey } from "./crypto/keystore";
+import { isAuthenticatedWrap } from "./crypto/keys";
 import { deleteEmbeddings } from "./db/vec-store";
 import * as embedding from "./embedding";
 import {
@@ -958,6 +959,10 @@ function localRowGate(table: string): string {
     case "distillations":
     case "temporal_messages":
       return `EXISTS (SELECT 1 FROM projects p WHERE p.id = ${table}.project_id AND p.tenant_id = '')`;
+    // Team keys don't go through the outbox (its row id has no scope), see team-keys.ts
+    // in the gateway.
+    case "scope_keys":
+      return "scope_keys.scope_id = scope_keys.member_user_id";
     default:
       return "1 = 1";
   }
@@ -1041,6 +1046,27 @@ export function readOutbox(
          FROM sync_outbox WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?`,
     )
     .all(LOCAL_TENANT_ID, sinceSeq, limit) as unknown as OutboxEntry[];
+}
+
+/**
+ * Queue an entry again behind everything else, for a row that can't be pushed yet but must
+ * not hold up the rows after it. Returns the new entry's seq.
+ */
+export function requeueOutbox(entry: OutboxEntry): number {
+  assertLocalSyncContext("requeueOutbox");
+  db()
+    .query(
+      `INSERT INTO sync_outbox (table_name, row_id, op, changed_at, tenant_id)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(
+      entry.table_name,
+      entry.row_id,
+      entry.op,
+      entry.changed_at,
+      LOCAL_TENANT_ID,
+    );
+  return maxOutboxSeq();
 }
 
 /**
@@ -1275,6 +1301,8 @@ function seedSelect(table: string): string {
     // drops it — not in syncColumns).
     case "projects":
       return "SELECT * FROM projects WHERE tenant_id = '' AND git_remote IS NOT NULL ORDER BY created_at DESC, id";
+    case "scope_keys":
+      return `SELECT * FROM scope_keys WHERE ${localRowGate(table)}`;
     default:
       return `SELECT * FROM ${table}`;
   }
@@ -1808,6 +1836,14 @@ function entityTeamScope(entityId: string): string | null {
  *   - entity_aliases       → follows its entity
  *   - entity_relations     → team iff BOTH endpoints resolve to the SAME team (else personal)
  */
+export const TEAM_CONTENT_TABLES: readonly string[] = [
+  "knowledge",
+  "knowledge_entity_refs",
+  "entities",
+  "entity_aliases",
+  "entity_relations",
+];
+
 export function teamScopeForContent(
   table: string,
   rowId: string,
@@ -2160,6 +2196,9 @@ export function applyRemoteMeta(row: Record<string, unknown>): void {
  * keystore (which invalidates its in-memory DEK cache for the scope). Runs under
  * apply-suppression so the pulled row is not re-enqueued for push. Takes the FULL
  * remote row (not stripped) because it needs `scope_id`.
+ *
+ * Never replaces a personal key this account made with one that has no proof of origin.
+ * The sync engine also checks the proof itself, which is async (acceptsRemoteScopeKey).
  */
 export function applyRemoteScopeKey(remote: Record<string, unknown>): void {
   assertLocalSyncContext("applyRemoteScopeKey");
@@ -2171,6 +2210,11 @@ export function applyRemoteScopeKey(remote: Record<string, unknown>): void {
       : new Uint8Array(remote.wrapped_dek as Uint8Array);
   const keyEpoch = Number(remote.key_epoch ?? 0);
   const updatedAt = Date.parse(asString(remote.updated_at)) || Date.now();
+  if (
+    !isAuthenticatedWrap(wrapped) &&
+    holdsOwnScopeKey(scopeId, memberUserId, keyEpoch)
+  )
+    return;
   withApplying(() =>
     putWrappedScopeKey(scopeId, memberUserId, wrapped, keyEpoch, updatedAt),
   );

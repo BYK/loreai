@@ -24,6 +24,7 @@ import {
   setProjectScope,
   setKV,
   syncData,
+  teamKeys,
 } from "@loreai/core";
 import {
   afterAll,
@@ -759,12 +760,7 @@ describe.skipIf(SKIP)(
       insertKnowledge("ke", PLAIN);
       const push = await pushOnce(client);
       expect(push.pushed).toBeGreaterThanOrEqual(1);
-      // NOTE: the DEK row is minted lazily INSIDE the first push (getScopeKey during
-      // encrypt), so its capture lands too late for that cycle. The real CLI path avoids
-      // this by eager-minting at `lore sync enable` (cmdEnable, #1182) so scope_keys ships
-      // with the first push; this engine-level test bypasses cmdEnable, so it flushes the
-      // DEK deterministically with a second push.
-      await pushOnce(client);
+      // The first push stores the DEK on the server before any content (#1182).
       const rk = await h.asUser(uid, (c) =>
         c.query("select 1 from public.scope_keys").then((x) => x.rows),
       );
@@ -863,7 +859,6 @@ describe.skipIf(SKIP)(
         .run(REL, META, now, now);
 
       await pushOnce(client);
-      await pushOnce(client); // flush the lazily-minted DEK (see knowledge test note)
 
       // The remote MUST hold ciphertext for the sealed columns and CLEARTEXT for
       // the structural ones (entity_type / alias_type / source).
@@ -979,7 +974,6 @@ describe.skipIf(SKIP)(
         )
         .run(VALUE, now);
       await pushOnce(client);
-      await pushOnce(client); // flush the lazily-minted DEK
 
       // Swap in the LOWER-id row ("a-1") with the SAME (type,value); push it so BOTH
       // exist on the remote (distinct ciphertext) with a-1's updated_at LATER.
@@ -1055,19 +1049,21 @@ describe.skipIf(SKIP)(
       const P1 = "body sealed at epoch one";
       const scope = uid; // v1 encryption scope = auth.uid()
 
-      // --- Device 1: arm encryption, push kr0 at epoch 0 (2nd push flushes the lazy DEK row). ---
+      // --- Device 1: arm encryption, push kr0 at epoch 0. ---
       keystore.setPassphrase("rotate me", { params: FAST });
       syncData.enableSync("basic");
       insertKnowledge("kr0", P0);
       await pushOnce(client);
-      await pushOnce(client);
       expect(keystore.currentScopeEpoch(scope)).toBe(0);
 
       // Rotate to epoch 1 (mint a fresh DEK, re-wrap to self) → new content seals at epoch 1.
-      const self = keystore.getAccountIdentity();
-      await keystore.rotateScopeKey(scope, 1, [
-        { userId: scope, publicKey: self.publicKey },
-      ]);
+      keystore.putWrappedScopeKey(
+        scope,
+        scope,
+        await keystore.preparePersonalScopeKey(scope, 1),
+        1,
+        Date.now(),
+      );
       expect(keystore.currentScopeEpoch(scope)).toBe(1);
       insertKnowledge("kr1", P1);
       await pushOnce(client); // kr1 (epoch 1) + the epoch-1 scope_keys row
@@ -1137,7 +1133,6 @@ describe.skipIf(SKIP)(
         )
         .run(Date.now(), Date.now());
       await pushOnce(client);
-      await pushOnce(client); // flush the lazily-minted DEK (scope_keys), like the knowledge test
 
       // The remote projects row must hold CIPHERTEXT for git_remote — a repo URL is
       // identifying metadata and must never reach the server in the clear.
@@ -1153,7 +1148,7 @@ describe.skipIf(SKIP)(
           Buffer.from(remoteProj[0].git_remote as string, "base64"),
         ),
       ).toBe(true);
-      // scope_keys must have landed (flushed by the 2nd push) so device-2 can unlock.
+      // scope_keys must have landed so device-2 can unlock.
       const rk = await h.asUser(uid, (c) =>
         c.query("select 1 from public.scope_keys").then((x) => x.rows),
       );
@@ -1225,6 +1220,7 @@ describe.skipIf(SKIP)("sync engine self-leave", () => {
     mockUid = member;
     keystore.setPassphrase("member pass", { params: fastKdf });
     await publishIdentityPub(clientFor(member));
+    const memberKey = keystore.getAccountIdentity().publicKey;
 
     keystore.lock();
     db().exec(
@@ -1237,6 +1233,7 @@ describe.skipIf(SKIP)("sync engine self-leave", () => {
     const client = clientFor(admin);
     const scope = await createTeam(client, "Self-leave sync");
     await addTeamMember(client, scope, member, "admin");
+    teamKeys.confirmKey(scope, member, memberKey);
 
     const projectPath = "/tmp/lore-self-leave-sync";
     const projectId = ensureProject(projectPath, "Self-leave sync");

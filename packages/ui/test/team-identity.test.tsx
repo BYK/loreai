@@ -204,8 +204,8 @@ describe("TeamPage account identity", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Invite teammate" }),
     );
-    const input = await screen.findByLabelText("Invite email");
-    fireEvent.input(input, { target: { value: "draft@example.com" } });
+    const input = await screen.findByLabelText("Invite role");
+    fireEvent.change(input, { target: { value: "editor" } });
     polling = true;
     view.switchTo(account("user-a"));
     await waitFor(() =>
@@ -213,8 +213,8 @@ describe("TeamPage account identity", () => {
         screen.getByRole("button", { name: "Create invite" }),
       ).toBeDisabled(),
     );
-    expect(screen.getByLabelText("Invite email")).toBe(input);
-    expect(input).toHaveValue("draft@example.com");
+    expect(screen.getByLabelText("Invite role")).toBe(input);
+    expect(input).toHaveValue("editor");
     fireEvent.submit(input.closest("form")!);
     expect(invite).not.toHaveBeenCalled();
     fireEvent.change(screen.getByRole("combobox", { name: "Team" }), {
@@ -227,8 +227,8 @@ describe("TeamPage account identity", () => {
         screen.getByRole("button", { name: "Create invite" }),
       ).toBeEnabled(),
     );
-    expect(screen.getByLabelText("Invite email")).toBe(input);
-    expect(input).toHaveValue("draft@example.com");
+    expect(screen.getByLabelText("Invite role")).toBe(input);
+    expect(input).toHaveValue("editor");
   });
 
   it("preserves a portal draft while the same account is being checked and guards its submit", async () => {
@@ -240,7 +240,7 @@ describe("TeamPage account identity", () => {
       acceptTeamInvite: accept,
     });
     fireEvent.click(await screen.findByRole("link", { name: "Settings" }));
-    await screen.findByLabelText("Invite email");
+    await screen.findByLabelText("Invite role");
     const join = await screen.findByTestId("team-join");
     await waitFor(() => expect(join).toBeEnabled());
     fireEvent.click(join);
