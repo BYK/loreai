@@ -57,6 +57,11 @@ vi.mock("../src/cli/upgrade-recovery", async (importOriginal) => {
   };
 });
 
+// Relative to the installed version, so that the release that bumps it doesn't fail these tests.
+const [major, minor] = VERSION.split(".").map(Number);
+const SKIPPED_VERSION = `${major}.${minor + 1}.0`;
+const TARGET_VERSION = `${major}.${minor + 2}.0`;
+
 const originalExecutable = process.execPath;
 
 beforeEach(() => {
@@ -317,7 +322,7 @@ describe("upgrade release notes", () => {
   function noteResponse() {
     return Response.json([
       {
-        tag_name: "0.42.0",
+        tag_name: TARGET_VERSION,
         draft: false,
         prerelease: false,
         body: "### New Features\n- An upgrade feature",
@@ -327,7 +332,7 @@ describe("upgrade release notes", () => {
 
   test("prints notes after a successful replacement and receipt publication", async () => {
     const fixture = receiptFixture(false);
-    vi.mocked(fetchLatestVersion).mockResolvedValue("0.42.0");
+    vi.mocked(fetchLatestVersion).mockResolvedValue(TARGET_VERSION);
     downloadedBinary();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(noteResponse()));
     await commandUpgrade(["--channel", "stable"]);
@@ -344,7 +349,7 @@ describe("upgrade release notes", () => {
 
   test("does not announce notes for a failed upgrade", async () => {
     const fixture = receiptFixture(false);
-    vi.mocked(fetchLatestVersion).mockResolvedValue("0.42.0");
+    vi.mocked(fetchLatestVersion).mockResolvedValue(TARGET_VERSION);
     vi.mocked(executeUpgrade).mockRejectedValue(new Error("download failed"));
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(noteResponse()));
     await expect(commandUpgrade(["--channel", "stable"])).rejects.toThrow(
@@ -361,7 +366,7 @@ describe("upgrade release notes", () => {
     downloadedBinary();
     const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);
-    await commandUpgrade(["--offline", "--version", "0.42.0"]);
+    await commandUpgrade(["--offline", "--version", TARGET_VERSION]);
     expect(readFileSync(fixture.executable, "utf8")).toBe(
       "new verified binary",
     );
@@ -370,14 +375,14 @@ describe("upgrade release notes", () => {
 
   test("a notes failure does not prevent a successful replacement", async () => {
     const fixture = receiptFixture(false);
-    vi.mocked(fetchLatestVersion).mockResolvedValue("0.42.0");
+    vi.mocked(fetchLatestVersion).mockResolvedValue(TARGET_VERSION);
     downloadedBinary();
     await commandUpgrade(["--channel", "stable"]);
     expect(readFileSync(fixture.executable, "utf8")).toBe(
       "new verified binary",
     );
     expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain(
-      "Release notes: https://github.com/BYK/loreai/releases/tag/0.42.0",
+      `Release notes: https://github.com/BYK/loreai/releases/tag/${TARGET_VERSION}`,
     );
   });
 
@@ -393,19 +398,19 @@ describe("upgrade release notes", () => {
 
   test("check reports the feature titles between installed and target stable versions", async () => {
     receiptFixture(false);
-    vi.mocked(fetchLatestVersion).mockResolvedValue("0.42.0");
+    vi.mocked(fetchLatestVersion).mockResolvedValue(TARGET_VERSION);
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
         Response.json([
           {
-            tag_name: "0.42.0",
+            tag_name: TARGET_VERSION,
             draft: false,
             prerelease: false,
             body: "### New Features ✨\n- Search project memory (#123)\n### Internal Changes 🔧\n- Hide this implementation detail",
           },
           {
-            tag_name: "0.41.0",
+            tag_name: SKIPPED_VERSION,
             draft: false,
             prerelease: false,
             body: "### Bug Fixes 🐛\n- Preserve reader position (#122)",
