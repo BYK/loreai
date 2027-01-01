@@ -12,6 +12,7 @@ import {
   listSessionPromptDeltas,
   setModelLimits,
   setMaxLayer0Tokens,
+  setForceMinLayer,
   transform,
   evictSession,
   calibrate,
@@ -65,7 +66,9 @@ beforeEach(() => {
   clearSpeculativeSource();
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-09-08T00:00:00Z"));
-  db().exec("DELETE FROM source_windows; DELETE FROM temporal_messages");
+  db().exec(
+    "DELETE FROM source_windows; DELETE FROM temporal_messages; DELETE FROM distillations; DELETE FROM session_state",
+  );
   ensureProject(projectPath);
   saveSessionTracking(sessionID, {});
   evictSession(sessionID);
@@ -464,6 +467,100 @@ it("reconciles historical edits even when the old boundary is unchanged", async 
   expect(retried.timing.observations.source_speculative_jump).toBe(5580);
   expect(retried.timing.observations.source_converted_messages).toBe(0);
 });
+
+it.each([false, true])(
+  "treats an edited gateway-ID head as authoritative, not lost history (restart: %s)",
+  async (restartBeforeEdit) => {
+    // Regression for the stale gateway anchor: deterministicID folds message
+    // content into the ID (temporal-adapter.ts), so editing the first user
+    // message changes the anchor without evicting anything. The gradient must
+    // re-anchor rather than inject the cached summary of the OLD prompt above
+    // the complete edited replay and then keep prefix shipment latched via
+    // prefixCommitted — also when a restart lands between turn and edit.
+    const source = messages.slice(0, 6);
+    accept((await prepare(source)).prepared);
+
+    // A prefix-free Layer-1 turn whose zero evictions OMIT the distilled prefix
+    // (distilledTokens === 0): the anchor has not yet flipped, so the edited
+    // replay below is the first turn where the stale anchor is observable.
+    calibrate(0); // zero overhead so the tiny fixture yields a positive usable budget
+    setMaxLayer0Tokens(500_000);
+    setForceMinLayer(1, sessionID);
+    const small = await prepare([
+      ...source,
+      { role: "user", content: [{ type: "text", text: "trim to layer 1" }] },
+    ]);
+    const compressed = accept(small.prepared);
+    expect(compressed.layer).toBe(1);
+    expect(compressed.distilledTokens).toBe(0);
+
+    // A summary of the ORIGINAL prompt becomes available after that turn.
+    db()
+      .query(`INSERT INTO distillations
+    (id, project_id, session_id, narrative, facts, observations, source_ids,
+     generation, token_count, archived, created_at)
+    VALUES (?, ?, ?, ?, '[]', ?, '[]', 0, 30, 0, 1)`)
+      .run(
+        "stale-edit-distillation",
+        projectId(projectPath)!,
+        sessionID,
+        "Summary of the ORIGINAL first user message.",
+        "Summary of the ORIGINAL first user message.",
+      );
+
+    if (restartBeforeEdit) {
+      saveGradientState(sessionID);
+      evictSession(sessionID);
+      setForceMinLayer(1, sessionID);
+    }
+
+    // The host edits the FIRST user message and replays the whole history from
+    // index 0 (same count, no sourceWindow offset, nothing evicted): an
+    // authoritative edit, not a front-trim. deterministicID folds content into
+    // the gateway ID, so prepare() yields a replaced head ID — the stale anchor
+    // must be re-anchored and the cached summary of the OLD prompt must NOT ship.
+    const editedSource: GatewayMessage[] = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "historical branch edit — replaces the original prompt",
+          },
+        ],
+      },
+      ...source.slice(1),
+      { role: "user", content: [{ type: "text", text: "trim to layer 1" }] },
+    ];
+    const replayedPrepared = await prepare(editedSource);
+    const oldHeadId = small.prepared.loreMessages[0].info.id;
+    const newHeadId = replayedPrepared.prepared.loreMessages[0].info.id;
+    expect(newHeadId).not.toBe(oldHeadId); // content-derived gateway ID changed
+    expect(replayedPrepared.prepared.loreMessages.length).toBe(
+      small.prepared.loreMessages.length,
+    );
+    const replayed = accept(replayedPrepared.prepared);
+    expect(replayed.layer).toBe(1);
+    expect(replayed.distilledTokens).toBe(0);
+    expect(
+      replayed.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+
+    // The latch is gone: a later restart that reloads persisted state still does
+    // not resurrect the stale prefix signal for this intact edited history.
+    saveGradientState(sessionID);
+    evictSession(sessionID);
+    const afterRestart = transform({
+      messages: replayedPrepared.prepared.loreMessages,
+      projectPath,
+      sessionID,
+    });
+    expect(afterRestart.distilledTokens).toBe(0);
+    expect(
+      afterRestart.messages.some((m) => m.info.id.startsWith("lore-distilled")),
+    ).toBe(false);
+  },
+);
 
 it.each(["rewind", "protocol", "corrupt", "adapter"])(
   "fully reconciles a %s boundary",
