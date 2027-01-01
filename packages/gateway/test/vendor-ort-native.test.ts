@@ -108,10 +108,10 @@ describe("vendor-ort-native asset selection (real package)", () => {
     expect(linux).not.toContain("libonnxruntime_providers_tensorrt.so");
   });
 
-  test("npm package assets retain optional Linux GPU providers", () => {
+  test("npm package assets omit optional Linux GPU providers", () => {
     const linux = collectOrtFiles("linux/x64").map((f) => f.file);
-    expect(linux).toContain("libonnxruntime_providers_cuda.so");
-    expect(linux).toContain("libonnxruntime_providers_tensorrt.so");
+    expect(linux).not.toContain("libonnxruntime_providers_cuda.so");
+    expect(linux).not.toContain("libonnxruntime_providers_tensorrt.so");
   });
 
   test("darwin keeps the addon's install-name dylib, drops the versioned duplicate", () => {
