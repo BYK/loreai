@@ -20890,6 +20890,7 @@ async function handleProvisionalConversationTurn(
   }
 
   let accumulated: GatewayResponse;
+  let upstreamErrorMessage: string | undefined;
   try {
     accumulated = req.stream
       ? forwarded.effectiveProtocol === "openai-responses"
@@ -20909,6 +20910,21 @@ async function handleProvisionalConversationTurn(
               allowPostTerminalNoop: isOpenCodeZenOpenAIStream(
                 requestUpstream.route,
               ),
+              onValidatedEvent: (_event, data) => {
+                if (data === "[DONE]") return;
+                const frame = JSON.parse(data) as {
+                  error?: { message?: unknown };
+                  choices?: Array<{
+                    finish_reason?: string | null;
+                    error?: { message?: unknown };
+                  }>;
+                };
+                const choice = frame.choices?.[0];
+                const message = choice?.error?.message ?? frame.error?.message;
+                if (typeof message === "string" && message.trim()) {
+                  upstreamErrorMessage = message.trim().slice(0, 2048);
+                }
+              },
             })
           : forwarded.effectiveProtocol === "gemini"
             ? await accumulateGeminiSSEStream(upstreamResponse, {
@@ -20995,6 +21011,16 @@ async function handleProvisionalConversationTurn(
     throw new Error("upstream Gemini request did not complete");
   }
   abortScope.dispose();
+  if (accumulated.stopReason === "error") {
+    return errorResponse(
+      502,
+      `The upstream model ${accumulated.model || req.model} failed while resuming the conversation (finish_reason: error).` +
+        (upstreamErrorMessage
+          ? ` Provider message: ${upstreamErrorMessage}`
+          : "") +
+        " Please retry the request.",
+    );
+  }
   const response = nonStreamHttpResponse(
     accumulated,
     req.protocol,
@@ -24772,9 +24798,6 @@ async function handleConversationTurnPrepared(
         continuationResp.codexRateLimits = cumulativeCodexRateLimits;
       }
       currentResp = continuationResp;
-      // An error finish must fail the turn before any recovery path can turn it
-      // into a successful 200.
-      if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
       if (
         gatewayRecallEnabled &&
         currentResp.content.filter(

@@ -113,7 +113,7 @@ const ERROR_OPENAI = JSON.stringify({
   usage: { prompt_tokens: 5, completion_tokens: 1637 },
 });
 
-const ERROR_OPENAI_SSE =
+const errorOpenAISSE = (message?: string) =>
   `data: ${JSON.stringify({
     id: "c4",
     model: "gpt-4o-mini",
@@ -122,10 +122,19 @@ const ERROR_OPENAI_SSE =
   `data: ${JSON.stringify({
     id: "c4",
     model: "gpt-4o-mini",
-    choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+    choices: [
+      {
+        index: 0,
+        delta: {},
+        finish_reason: "error",
+        ...(message ? { error: { message } } : {}),
+      },
+    ],
     usage: { prompt_tokens: 5, completion_tokens: 1637 },
   })}\n\n` +
   "data: [DONE]\n\n";
+
+const ERROR_OPENAI_SSE = errorOpenAISSE();
 
 const ERROR_MIXED_TOOL_OPENAI = JSON.stringify({
   id: "c5",
@@ -273,26 +282,139 @@ describe("upstream finish_reason error", () => {
     await assertFailedTurnNotPersisted(8, 1639, sourceId);
   });
 
-  test("recall continuation ending in empty error is not recovered into a successful turn", async () => {
-    let calls = 0;
-    const res = await runWithUpstream(
-      () => {
-        calls++;
-        if (calls === 1) return RECALL_ONLY_OPENAI;
-        if (calls === 2) return ERROR_OPENAI;
-        // A valid response a recovery attempt would happily accept.
-        return NONEMPTY_OPENAI;
-      },
-      "application/json",
-      false,
-      true,
-    );
-    expect(res.status).toBe(502);
-    await res.text();
-    await settled();
-    expect(calls).toBe(2);
-    await assertFailedTurnNotPersisted(8, 1639);
-  });
+  test.each([true, false])(
+    "recovers an empty recall error; recovery succeeds=%s",
+    async (succeeds) => {
+      let calls = 0;
+      const res = await runWithUpstream(
+        () => {
+          calls++;
+          if (calls === 1) return RECALL_ONLY_OPENAI;
+          if (calls === 2) return ERROR_OPENAI;
+          return succeeds ? NONEMPTY_OPENAI : ERROR_OPENAI;
+        },
+        "application/json",
+        false,
+        true,
+      );
+      expect(res.status).toBe(succeeds ? 200 : 502);
+      const body = await res.text();
+      await settled();
+      expect(calls).toBe(3);
+      if (succeeds) {
+        expect(body).toContain("hello");
+      } else {
+        await assertFailedTurnNotPersisted(13, 3276);
+      }
+    },
+  );
+
+  test.each([undefined, "Provider capacity exceeded"])(
+    "rejects a streaming error during provisional session adoption (detail: %s)",
+    async (detail) => {
+      harness = await createHarness({ fixtures: [] });
+      const { setUpstreamInterceptor } = await import("../src/pipeline");
+      setUpstreamInterceptor(
+        async () =>
+          new Response(NONEMPTY_OPENAI, {
+            headers: { "content-type": "application/json" },
+          }),
+      );
+      const send = (
+        sessionId: string,
+        messages: Array<{ role: string; content: string }>,
+        stream = false,
+      ) => {
+        if (!harness) throw new Error("expected test harness");
+        return harness.request("/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer sk-test",
+            "x-lore-agent": "code",
+            "x-lore-session-id": sessionId,
+            "x-lore-project": process.cwd(),
+          },
+          body: JSON.stringify({
+            model: "gpt-4o-mini",
+            messages,
+            stream,
+            max_tokens: 50,
+          }),
+        });
+      };
+      const first = {
+        role: "user",
+        content: "first distinctive request for adoption",
+      };
+      const second = {
+        role: "user",
+        content: "second distinctive request for adoption",
+      };
+      const answer = { role: "assistant", content: "hello" };
+      let response = await send("original", [first]);
+      expect(response.status).toBe(200);
+      await response.text();
+      response = await send("original", [first, answer, second]);
+      expect(response.status).toBe(200);
+      await response.text();
+      await settled();
+      const before = harness.queryDB(
+        "SELECT session_id, header_session_id FROM session_state",
+      );
+      expect(before).toHaveLength(1);
+      await harness.restartPipeline();
+      setUpstreamInterceptor(
+        async () =>
+          new Response(errorOpenAISSE(detail), {
+            headers: { "content-type": "text/event-stream" },
+          }),
+      );
+      response = await send(
+        "resumed",
+        [
+          first,
+          answer,
+          second,
+          answer,
+          { role: "user", content: "third request after restart" },
+        ],
+        true,
+      );
+      expect(response.status).toBe(502);
+      const errorBody = await response.text();
+      expect(errorBody).toContain("gpt-4o-mini");
+      expect(errorBody).toContain("finish_reason: error");
+      if (detail) expect(errorBody).toContain(detail);
+      await settled();
+      expect(
+        harness.queryDB(
+          "SELECT session_id, header_session_id FROM session_state",
+        ),
+      ).toEqual(before);
+      setUpstreamInterceptor(
+        async () =>
+          new Response(NONEMPTY_OPENAI, {
+            headers: { "content-type": "application/json" },
+          }),
+      );
+      response = await send("resumed", [
+        first,
+        answer,
+        second,
+        answer,
+        { role: "user", content: "third request after restart" },
+      ]);
+      expect(response.status).toBe(200);
+      await response.text();
+      await settled();
+      expect(
+        harness.queryDB(
+          "SELECT session_id, header_session_id FROM session_state",
+        ),
+      ).toEqual([{ ...before[0], header_session_id: "resumed" }]);
+    },
+  );
 });
 
 describe("empty-completion telemetry wiring", () => {
