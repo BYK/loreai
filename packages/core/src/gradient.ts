@@ -23,7 +23,7 @@ import { SemanticTokenCache } from "./semantic-token-cache";
 
 type MessageWithParts = LoreMessageWithParts;
 
-/** Exact aggregates for source messages preceding a bounded raw window. */
+/** Exact aggregates for source messages preceding a validated append-only window. */
 export interface SourceWindow {
   offset: number;
   omittedTokens: number;
@@ -31,6 +31,8 @@ export interface SourceWindow {
   prefixTokens: number[];
   /** Prior transformed IDs certify that no prior raw window lies in the omitted prefix. */
   previousWindowIDs: string[];
+  /** Ordered raw IDs for the omitted prefix, when retained by the checkpoint. */
+  omittedMessageIDs?: string[];
 }
 
 export class FullSourceRequired extends Error {
@@ -838,6 +840,8 @@ type SessionState = {
   lastKnownMessageCount: number;
   /** High-water raw message count ever observed for this session — detects host front-trimming */
   maxSeenMessageCount: number;
+  /** Ordered IDs from the last full raw replay, used to prove a tail rewind. */
+  lastRawMessageIDs?: string[];
   /** True once the distilled prefix shipped or the host lost raw history (front-trim). Never cleared: dropping a shipped prefix busts the cache, same as the maxSustainedLayer ratchet. */
   prefixCommitted: boolean;
   /** First raw message this gradient ever saw for the session — its absence from a later replay means history before it is gone */
@@ -3113,23 +3117,31 @@ export function resetRawWindowCache(sessionID?: string) {
   }
 }
 
-/**
- * True when the distilled prefix must ship even if Lore evicts nothing this
- * turn: it already shipped / history was lost before (latched, see
- * prefixCommitted), the host sent fewer raw messages than ever seen
- * (front-trim), or the replay no longer holds the first raw message ever seen
- * (a front-trim hidden by appends that keep the count level).
- */
-function mustShipPrefix(
+function hasHostHistoryLoss(
   sessState: SessionState,
   messages: MessageWithParts[],
-  sourceOffset = 0,
+  sourceOffset: number,
+  anchorMessageId: string | null,
+  omittedIDs: string[] | undefined,
 ): boolean {
+  if (
+    (sourceOffset === 0 || omittedIDs) &&
+    anchorMessageId !== null &&
+    !omittedIDs?.includes(anchorMessageId) &&
+    !messages.some((m) => m.info.id === anchorMessageId)
+  )
+    return true;
+  if (messages.length + sourceOffset >= sessState.maxSeenMessageCount)
+    return false;
+
+  // shortcut: without the previous full replay (e.g. after restart), keep the
+  // summary on shrinkage; persist ordered IDs if rewind across restart matters.
+  const previous = sessState.lastRawMessageIDs;
+  if (!previous || (sourceOffset > 0 && !omittedIDs)) return true;
+  const expectedId = (i: number) => (i === 0 ? anchorMessageId : previous[i]);
   return (
-    sessState.prefixCommitted ||
-    messages.length + sourceOffset < sessState.maxSeenMessageCount ||
-    (sessState.anchorMessageId !== null &&
-      !messages.some((m) => m.info.id === sessState.anchorMessageId))
+    Boolean(omittedIDs?.some((id, i) => id !== expectedId(i))) ||
+    messages.some((m, i) => m.info.id !== expectedId(sourceOffset + i))
   );
 }
 
@@ -3150,6 +3162,7 @@ function tryFitStable(input: {
   prefixTokens: number;
   distilledBudget: number;
   rawBudget: number;
+  keepPrefix: boolean;
   sessionID: string;
   sessState: SessionState;
 }): Omit<
@@ -3164,9 +3177,7 @@ function tryFitStable(input: {
   const cacheValid =
     rawWindowCache !== null && rawWindowCache.sessionID === input.sessionID;
   const sourceOffset = input.sourceWindow?.offset ?? 0;
-  const keepPrefix =
-    sourceOffset > 0 ||
-    mustShipPrefix(input.sessState, input.messages, sourceOffset);
+  const keepPrefix = sourceOffset > 0 || input.keepPrefix;
 
   if (cacheValid && rawWindowCache) {
     // Compute the pinned index from the stored raw count + new message growth.
@@ -3491,6 +3502,7 @@ function transformInner(input: {
   messages: MessageWithParts[];
   projectPath: string;
   sessionID?: string;
+  keepPrefix: boolean;
 }): TransformResult {
   const cfg = config();
 
@@ -3764,7 +3776,7 @@ function transformInner(input: {
     // nothing and forcing it would only latch maxSustainedLayer.
     const needsPostIdleCompact =
       effectiveMinLayer >= 1 ||
-      mustShipPrefix(sessState, input.messages, input.sourceWindow?.offset) ||
+      input.keepPrefix ||
       !layer0Passes(layer0Input, maxInput, maxInput) ||
       rawBodyTokens > postIdleRawBudget;
     if (needsPostIdleCompact) {
@@ -4088,6 +4100,7 @@ function transformInner(input: {
         prefixTokens: stagePrefixTokens,
         distilledBudget: trimBudget,
         rawBudget: stageRawBudget,
+        keepPrefix: input.keepPrefix,
         sessionID: sid,
         sessState,
       });
@@ -4108,11 +4121,7 @@ function transformInner(input: {
         rawBudget: stageRawBudget,
         strip: stage.strip,
         protectedTurns: stage.protectedTurns,
-        keepPrefix: mustShipPrefix(
-          sessState,
-          dedupMessages,
-          input.sourceWindow?.offset,
-        ),
+        keepPrefix: input.keepPrefix,
       });
     }
 
@@ -4295,25 +4304,40 @@ function transformWithCounts(input: {
   if (input.budget) applyModelBudget(input.budget);
 
   const attemptSid = input.sessionID ?? input.messages[0]?.info.sessionID;
+  const sourceOffset = input.sourceWindow?.offset ?? 0;
+  const prior = attemptSid ? getSessionState(attemptSid) : undefined;
+  const checkpointIDs = input.sourceWindow?.omittedMessageIDs;
+  const omittedIDs =
+    checkpointIDs?.length === sourceOffset ? checkpointIDs : undefined;
+  const headId = sourceOffset ? omittedIDs?.[0] : input.messages[0]?.info.id;
+  const nextId =
+    sourceOffset > 1
+      ? omittedIDs?.[1]
+      : input.messages[1 - sourceOffset]?.info.id;
   // Gateway IDs fold content in, so editing the first message renames the head
-  // while its successor keeps its ID. Re-anchor on that edit before
-  // mustShipPrefix runs; a front-trim always replaces the successor too.
-  if (attemptSid) {
-    const s = getSessionState(attemptSid);
-    const [head, next] = input.messages;
-    if (
-      head &&
-      next &&
-      s.anchorNextMessageId !== null &&
-      next.info.id === s.anchorNextMessageId &&
-      head.info.id !== s.anchorMessageId
-    )
-      s.anchorMessageId = head.info.id;
-  }
-  const original =
-    input.sourceWindow?.offset && attemptSid
-      ? getSessionState(attemptSid)
-      : undefined;
+  // while its successor keeps its ID. Before a successor exists, a new leading
+  // user prompt can replace the only raw message we have seen.
+  const anchorMessageId =
+    prior &&
+    headId !== undefined &&
+    ((prior.maxSeenMessageCount === 1 &&
+      sourceOffset === 0 &&
+      input.messages[0]?.info.role === "user") ||
+      nextId === prior.anchorNextMessageId)
+      ? headId
+      : (prior?.anchorMessageId ?? null);
+  const historyLost =
+    prior !== undefined &&
+    !prior.prefixCommitted &&
+    hasHostHistoryLoss(
+      prior,
+      input.messages,
+      sourceOffset,
+      anchorMessageId,
+      omittedIDs,
+    );
+  const keepPrefix = Boolean(prior?.prefixCommitted) || historyLost;
+  const original = sourceOffset > 0 ? prior : undefined;
   const originalUrgent = attemptSid
     ? urgentDistillationMap.get(attemptSid)
     : undefined;
@@ -4340,7 +4364,7 @@ function transformWithCounts(input: {
 
   let result: TransformResult;
   try {
-    result = transformInner(input);
+    result = transformInner({ ...input, keepPrefix });
   } catch (error) {
     if (original && attemptSid) {
       sessionStates.set(attemptSid, original);
@@ -4369,27 +4393,26 @@ function transformWithCounts(input: {
     state.lastTransformedCount = result.messages.length;
     state.lastTransformEstimate = result.totalTokens;
     state.lastLayer = result.layer;
-    const totalRawSeen =
-      input.messages.length + (input.sourceWindow?.offset ?? 0);
-    // A host front-trim loses raw history for good; latch it like a shipped
-    // prefix because the watermark comparison forgets once the count regrows.
-    if (result.distilledTokens > 0 || totalRawSeen < state.maxSeenMessageCount)
-      state.prefixCommitted = true;
+    const totalRawSeen = input.messages.length + sourceOffset;
+    // Latch real host history loss even when no summary is available yet.
+    if (result.distilledTokens > 0 || historyLost) state.prefixCommitted = true;
     // Remember the first raw message ever seen: a later replay that still
     // holds it kept the history (e.g. after a restart onto a larger window),
     // one without it lost the history before it — even when appends keep the
     // count level. Set once so that loss stays visible.
-    if (state.anchorMessageId === null && input.messages[0])
-      state.anchorMessageId = input.messages[0].info.id;
-    if (
-      input.messages[1] &&
-      input.messages[0].info.id === state.anchorMessageId
-    )
-      state.anchorNextMessageId = input.messages[1].info.id;
-    state.maxSeenMessageCount = Math.max(
-      state.maxSeenMessageCount,
-      totalRawSeen,
-    );
+    if (headId !== undefined) {
+      state.anchorMessageId = anchorMessageId ?? headId;
+      if (headId === state.anchorMessageId)
+        state.anchorNextMessageId = nextId ?? null;
+    }
+    // A proven rewind becomes the baseline for the replacement branch.
+    state.maxSeenMessageCount = state.prefixCommitted
+      ? Math.max(state.maxSeenMessageCount, totalRawSeen)
+      : totalRawSeen;
+    state.lastRawMessageIDs =
+      !state.prefixCommitted && (sourceOffset === 0 || omittedIDs)
+        ? (omittedIDs ?? []).concat(input.messages.map((m) => m.info.id))
+        : undefined;
     // Ratchet the high-water compression layer (1-3 only). Layer 0 never lowers
     // it; layer 4 (emergency) is excluded so a one-shot overflow bust never traps
     // the session at emergency — after recovery it settles back to this floor.
@@ -4533,7 +4556,7 @@ function tryFit(input: {
   rawFillBudget?: number;
   /**
    * Ship the distilled prefix even when this call evicts nothing
-   * (`cutoff === 0`) — see mustShipPrefix().
+   * (`cutoff === 0`) — see hasHostHistoryLoss().
    */
   keepPrefix?: boolean;
 }): Omit<

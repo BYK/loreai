@@ -256,9 +256,10 @@ function accept(prepared: Awaited<ReturnType<typeof prepare>>["prepared"]) {
   return result;
 }
 it("converts only the appended suffix after warm and database-reopen resumes", async () => {
-  accept((await prepare(messages)).prepared);
+  const history = messages.slice(0, 4000);
+  accept((await prepare(history)).prepared);
   expect(
-    (await prepare(messages)).timing.observations.source_estimated_messages,
+    (await prepare(history)).timing.observations.source_estimated_messages,
   ).toBe(0);
   for (const restart of [false, true]) {
     if (restart) {
@@ -266,7 +267,7 @@ it("converts only the appended suffix after warm and database-reopen resumes", a
       close();
     }
     const source = [
-      ...messages,
+      ...history,
       {
         role: "user" as const,
         content: [{ type: "text" as const, text: "continue" }],
@@ -277,7 +278,7 @@ it("converts only the appended suffix after warm and database-reopen resumes", a
     expect(timing.observations.source_estimated_messages).toBe(1);
     expect(prepared.loreMessages.length).toBeLessThanOrEqual(2049);
     expect(timing.counts.parts).toBe(prepared.loreMessages.length);
-    expect(prepared.temporalInput.assistantIndex).toBe(5581);
+    expect(prepared.temporalInput.assistantIndex).toBe(source.length);
     const actual = transform({
       messages: prepared.loreMessages,
       projectPath,
@@ -286,6 +287,10 @@ it("converts only the appended suffix after warm and database-reopen resumes", a
     });
     evictSession(sessionID);
     const full = (await prepare(source, true)).prepared;
+    const window = prepared.sourceWindow!;
+    expect(window.omittedMessageIDs).toEqual(
+      full.loreMessages.slice(0, window.offset).map((m) => m.info.id),
+    );
     const expected = transform({
       messages: full.loreMessages,
       projectPath,
