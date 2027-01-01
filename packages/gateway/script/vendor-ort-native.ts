@@ -52,7 +52,8 @@ const ORT_TARGET_SUBDIR: Record<VendorTarget, string> = {
  *  runtime loader points `__LORE_ORT_BINDING_PATH__` at the extracted copy. */
 export const ORT_BINDING_FILE = "onnxruntime_binding.node";
 
-/** Native provider libraries that Lore does not need in its CPU-only SEA. */
+/** GPU libraries that onnxruntime-node's install script downloads on linux-x64. Lore only runs on
+ *  the CPU, and with them the npm package is over 200 MB, which npm refuses. */
 const OPTIONAL_GPU_PROVIDER_FILES = new Set([
   "libonnxruntime_providers_cuda.so",
   "libonnxruntime_providers_tensorrt.so",
@@ -159,8 +160,8 @@ export function dropVersionedLibAliases(all: readonly string[]): string[] {
 /**
  * The native files for one onnxruntime-node platform, given its `bin/napi-v<N>`
  * subdir (e.g. `"linux/x64"`, `"win32/arm64"`). Returns every file in the dir
- * MINUS longer-versioned aliases of another shared library. A library can ship
- * multiple version-named copies of identical bytes that a single linker
+ * MINUS the GPU providers and longer-versioned aliases of another shared
+ * library. A library can ship multiple version-named copies of identical bytes that a single linker
  * install-name/SONAME resolves to:
  *   linux : `libonnxruntime.so.1` (the SONAME the addon NEEDs) alongside a
  *           historical `libonnxruntime.so.1.<version>`;
@@ -175,7 +176,6 @@ export function dropVersionedLibAliases(all: readonly string[]): string[] {
  */
 export function collectOrtFiles(
   binSubdir: string,
-  options: { includeOptionalProviders?: boolean } = {},
 ): Array<{ file: string; srcPath: string }> {
   const dir = join(ortNodeBinRoot(), binSubdir);
   if (!existsSync(dir)) {
@@ -185,9 +185,7 @@ export function collectOrtFiles(
   }
   const all = readdirSync(dir).filter((f) => !f.startsWith("."));
   const kept = dropVersionedLibAliases(all).filter(
-    (file) =>
-      options.includeOptionalProviders !== false ||
-      !OPTIONAL_GPU_PROVIDER_FILES.has(file),
+    (file) => !OPTIONAL_GPU_PROVIDER_FILES.has(file),
   );
   if (!kept.includes(ORT_BINDING_FILE)) {
     throw new Error(
@@ -213,9 +211,7 @@ export function ortNativeAssets(
   for (const target of targets) {
     out.set(
       target,
-      collectOrtFiles(ORT_TARGET_SUBDIR[target], {
-        includeOptionalProviders: false,
-      }).map(({ file, srcPath }) => ({
+      collectOrtFiles(ORT_TARGET_SUBDIR[target]).map(({ file, srcPath }) => ({
         file,
         srcPath,
         assetKey: ortAssetKey(target, file),
