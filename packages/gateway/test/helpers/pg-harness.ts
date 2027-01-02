@@ -74,6 +74,8 @@ export interface PgHarness {
   restUrl?: string;
   /** Mint a JWT for a user (role=authenticated, sub=uid). */
   userJwt(uid: string): string;
+  /** Everything the containers have logged so far. */
+  logs(): Promise<string>;
   stop(): Promise<void>;
 }
 
@@ -260,6 +262,17 @@ export async function startPgHarness(
           [email, confirmed ? new Date().toISOString() : null],
         );
         return rows[0].id as string;
+      },
+      async logs() {
+        const names = restUrl ? [name, restName] : [name];
+        const outputs = await Promise.all(
+          names.map((container) =>
+            exec("docker", ["logs", container], {
+              maxBuffer: 64 * 1024 * 1024,
+            }),
+          ),
+        );
+        return outputs.map((out) => out.stdout + out.stderr).join("\n");
       },
       async stop() {
         await client.end().catch(() => {});

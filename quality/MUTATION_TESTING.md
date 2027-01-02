@@ -14,12 +14,13 @@ cases (#816).
 ```bash
 pnpm mutation                                              # configured scope (sync modules)
 pnpm mutation -- --mutate "packages/core/src/sync-data.ts" # one module
+pnpm mutation:crypto                                       # encryption code, see below
 ```
 
 Report: `reports/mutation/index.html` (browse) and `reports/mutation/mutation.json`
 (machine-readable). Both gitignored.
 
-- **No hard gate.** `stryker.config.mjs` sets `thresholds.break = null` — the run
+- **No hard gate, except for the encryption code.** `stryker.config.mjs` sets `thresholds.break = null` — the run
   never fails CI. We record a baseline and ratchet over time.
 - **CI:** `.github/workflows/mutation.yml` runs weekly + on demand and uploads the
   report as an artifact.
@@ -27,6 +28,29 @@ Report: `reports/mutation/index.html` (browse) and `reports/mutation/mutation.js
   `vitest.mutation.config.ts` narrows the per-mutant run to those modules' direct
   tests. `ltm.ts` / `gradient.ts` are a later expansion (coverage spread across
   many test files).
+
+## Encryption code (`packages/core/src/crypto`) — blocks
+
+`stryker.crypto.config.mjs` runs in CI on every pull request that changes this code or
+its tests, as part of `CI Status`. It fails below `thresholds.break`. Report:
+`reports/mutation-crypto/index.html`, also an artifact of the run. If it fails, write a
+test for the survivor. Don't lower the threshold.
+
+| 2027-01-02 | Score | Killed | Survived | No coverage |
+|---|---|---|---|---|
+| All | **94.26%** | 575 | 33 | 2 |
+| `envelope.ts` | 98.86% | 87 | 1 | 0 |
+| `keys.ts` | 94.38% | 151 | 7 | 2 |
+| `keystore.ts` | 92.53% | 161 | 13 | 0 |
+| `team-keys.ts` | 93.62% | 176 | 12 | 0 |
+
+What survives, from reading the report (not applied by hand one by one): caches and
+initial values that change nothing but speed, texts of error messages, and second checks
+behind a first one that already refuses, such as the payload checks in `unwrapTeamKeys`,
+which only a confirmed teammate's broken client can reach.
+
+A mutant can't show that an old format still opens, because a round trip changes both
+sides. `crypto-examples.test.ts` does that, with values made by Lore 0.41.1.
 
 ## ⚠️ Triage a survivor by hand-applying the EXACT mutant
 

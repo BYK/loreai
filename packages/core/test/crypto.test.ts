@@ -1,4 +1,22 @@
 import { describe, expect, it } from "vitest";
+import {
+  buildAad,
+  generateDek,
+  generateIdentityKeypair,
+  identityPublicKey,
+  isEnvelope,
+  open,
+  parseHeader,
+  seal,
+  unwrapDek,
+  unwrapDekAuthenticated,
+  unwrapTeamKeys,
+  unwrapWithKek,
+  wrapDekAuthenticated,
+  wrapDekForMember,
+  wrapTeamKeys,
+  wrapWithKek,
+} from "../src/crypto";
 import { crypto as lc } from "../src/index";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -389,5 +407,100 @@ describe("authenticated DEK wraps", () => {
     await expect(
       lc.unwrapDekAuthenticated(me.secretKey, me.publicKey, plain, ctx),
     ).rejects.toThrow(/does not prove/);
+  });
+});
+
+describe("malformed input", () => {
+  const key = generateDek();
+  const short = key.subarray(1);
+  const id = generateIdentityKeypair();
+  const ctx = { scopeId: "scope", memberUserId: "member", keyEpoch: 2 };
+
+  it("refuses keys of the wrong length, and says which", async () => {
+    const refused: Array<[RegExp, () => unknown]> = [
+      [/seal: DEK must be 32/, () => seal(short, enc("x"))],
+      [/open: DEK must be 32/, () => open(short, seal(key, enc("x")))],
+      [/identity secret key must be 32/, () => identityPublicKey(short)],
+      [/KEK must be 32/, () => wrapWithKek(short, key)],
+      [/KEK must be 32/, () => unwrapWithKek(short, wrapWithKek(key, key))],
+      [/recipient pubkey must be 32/, () => wrapDekForMember(short, key)],
+      [/DEK must be 32/, () => wrapDekForMember(id.publicKey, short)],
+      [/recipient secret key must be 32/, () => unwrapDek(short, key)],
+      [
+        /DEK must be 32/,
+        () => wrapDekAuthenticated(id, id.publicKey, short, ctx),
+      ],
+      [
+        /DEK must be 32/,
+        () => wrapTeamKeys(id, id.publicKey, new Map([[2, short]]), ctx),
+      ],
+    ];
+    for (const [message, attempt] of refused)
+      await expect(async () => attempt()).rejects.toThrow(message);
+  });
+
+  it("refuses a key epoch that doesn't fit its field", () => {
+    for (const keyEpoch of [-1, 0x100000000, 1.5])
+      expect(() => seal(key, enc("x"), undefined, { keyEpoch })).toThrow(
+        /uint32/,
+      );
+  });
+
+  it("refuses a cut-off value as too short", async () => {
+    const envelope = seal(key, new Uint8Array(0));
+    expect(() => parseHeader(envelope.subarray(0, 30))).toThrow(/too short/);
+    expect(parseHeader(envelope.subarray(0, 31)).body).toHaveLength(0);
+
+    const plain = await wrapDekForMember(id.publicKey, key);
+    await expect(
+      unwrapDek(id.secretKey, plain.subarray(0, 32)),
+    ).rejects.toThrow(/too short/);
+    const proven = await wrapDekAuthenticated(id, id.publicKey, key, ctx);
+    await expect(
+      unwrapDekAuthenticated(
+        id.secretKey,
+        id.publicKey,
+        proven.subarray(0, 32),
+        ctx,
+      ),
+    ).rejects.toThrow(/too short/);
+  });
+
+  it("recognises an envelope only by its whole beginning", () => {
+    const envelope = seal(key, new Uint8Array(0));
+    expect(isEnvelope(envelope)).toBe(true);
+    expect(isEnvelope(envelope.subarray(0, 31))).toBe(true);
+    expect(isEnvelope(envelope.subarray(0, 30))).toBe(false);
+    for (const at of [0, 1, 2]) {
+      const changed = Uint8Array.from(envelope);
+      changed[at] ^= 1;
+      expect(isEnvelope(changed), `byte ${at}`).toBe(false);
+      expect(() => open(key, changed), `byte ${at}`).toThrow(
+        at === 2 ? /unsupported scheme/ : /bad magic/,
+      );
+    }
+  });
+
+  it("encodes part lengths in all four bytes", () => {
+    const length = 0x010203;
+    const aad = buildAad(new Uint8Array(length));
+    expect([...aad.subarray(0, 4)]).toEqual([0, 1, 2, 3]);
+    expect(aad).toHaveLength(4 + length);
+  });
+
+  it("refuses a team's keys that prove nothing or hold no current key", async () => {
+    const openKeys = (wrapped: Uint8Array, keyEpoch = 2) =>
+      unwrapTeamKeys(id.secretKey, id.publicKey, wrapped, { ...ctx, keyEpoch });
+    await expect(
+      openKeys(await wrapDekForMember(id.publicKey, key)),
+    ).rejects.toThrow(/do not prove/);
+    const keys = new Map([
+      [1, key],
+      [2, key],
+      [3, key],
+    ]);
+    const wrapped = await wrapTeamKeys(id, id.publicKey, keys, ctx);
+    // Later keys than the wrap is for are left out.
+    expect([...(await openKeys(wrapped)).keys()]).toEqual([2, 1]);
   });
 });

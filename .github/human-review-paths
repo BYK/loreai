@@ -1,0 +1,35 @@
+# A person has to approve every pull request that changes one of these files.
+# One git glob per line. Used by .github/workflows/human-review.yml.
+#
+# Add a file here when it starts to encrypt, decrypt or hold keys, when it
+# decides what sync sends or accepts, or when it defines a stored format.
+
+# Encryption and keys
+packages/core/src/crypto/**
+packages/gateway/src/team-keys.ts
+
+# Sync, teams, and what they send to the server
+packages/core/src/sync-data.ts
+packages/gateway/src/sync.ts
+packages/gateway/src/sync-conflicts.ts
+packages/gateway/src/sync-run.ts
+packages/gateway/src/team.ts
+packages/gateway/src/team-actions.ts
+packages/gateway/src/promotions.ts
+packages/gateway/src/supabase.ts
+
+# Stored formats (these files come with #2202)
+contracts/**
+packages/core/src/session-record.ts
+
+# The server's tables, access rules and functions
+supabase/migrations/**
+supabase/functions/**
+
+# The checks themselves
+.github/human-review-paths
+.github/scripts/human-review.mjs
+.github/workflows/human-review.yml
+packages/core/test/crypto-examples.test.ts
+packages/gateway/test/marker-phrase.integration.test.ts
+stryker.crypto.config.mjs

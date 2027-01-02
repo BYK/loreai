@@ -28,6 +28,7 @@ jobs:
       code: ${{ steps.force.outputs.code || steps.filter.outputs.code }}
       docs: ${{ steps.filter.outputs.docs }}
       hermes: ${{ steps.force.outputs.hermes || steps.filter.outputs.hermes }}
+      crypto: ${{ steps.filter.outputs.crypto }}
     steps:
       - uses: actions/checkout@v6
 
@@ -68,6 +69,16 @@ jobs:
             hermes:
               - 'packages/hermes/**'
               - '.github/workflows/ci.yml'
+            # The encryption code, and the tests and settings that
+            # mutation-crypto judges it by.
+            crypto:
+              - 'packages/core/src/crypto/**'
+              - 'packages/core/test/crypto*.test.ts'
+              - 'packages/core/test/stored-formats.test.ts'
+              - 'packages/core/test/keystore*.test.ts'
+              - 'packages/core/test/team-keys.test.ts'
+              - 'stryker*.config.mjs'
+              - 'vitest.mutation.crypto.config.ts'
 
       # Force code=true on main/release pushes — these always run full CI.
       # dorny/paths-filter only matters for PRs.
@@ -1550,10 +1561,41 @@ jobs:
         if: steps.install.outcome != 'success'
         run: echo "::warning::Skipped real-hermes ABC check — hermes-agent could not be installed (transient or unsupported runtime). The stubbed contract test still ran in hermes-test."
 
+  # ---------------------------------------------------------------------------
+  # Mutation testing of the encryption code.
+  #
+  # Breaks packages/core/src/crypto in several hundred small ways and fails when
+  # the tests notice too few of them. Unlike the weekly run on the sync code
+  # (mutation.yml), this one blocks, so that a change to the encryption code can't
+  # come with tests that don't pin it down. Needs no bundle: these tests only
+  # use the core sources.
+  # ---------------------------------------------------------------------------
+  mutation-crypto:
+    name: Encryption mutation tests
+    needs: [changes]
+    if: needs.changes.outputs.crypto == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: pnpm install --frozen-lockfile
+      - name: Run Stryker on the encryption code
+        run: pnpm run mutation:crypto
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-crypto-report
+          path: reports/mutation-crypto/
+
   ci-status:
     name: CI Status
     if: always()
-    needs: [changes, test, unit-test, coverage, binary-smoke-native, check-docs, check-links, check-preview-links, check-social, check-patches, actionlint, install-script-bash-compat, install-script-portability, sync-integration, hermes-test, hermes-real-abc]
+    needs: [changes, test, unit-test, coverage, binary-smoke-native, check-docs, check-links, check-preview-links, check-social, check-patches, actionlint, install-script-bash-compat, install-script-portability, sync-integration, mutation-crypto, hermes-test, hermes-real-abc]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1647,6 +1689,15 @@ jobs:
             syncItResult="${{ needs.sync-integration.result }}"
             if [ "$syncItResult" != "success" ]; then
               echo "::error::sync-integration did not succeed (result: $syncItResult)"
+              exit 1
+            fi
+          fi
+          # mutation-crypto is required whenever the encryption code or its
+          # tests changed; "skipped" otherwise is a pass.
+          if [ "${{ needs.changes.outputs.crypto }}" == "true" ]; then
+            mutationResult="${{ needs.mutation-crypto.result }}"
+            if [ "$mutationResult" != "success" ]; then
+              echo "::error::mutation-crypto did not succeed (result: $mutationResult)"
               exit 1
             fi
           fi

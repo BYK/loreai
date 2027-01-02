@@ -1,0 +1,116 @@
+name: Human review
+
+# Holds changes to encryption, sync and stored formats until a person approves
+# them. Everything else passes straight away.
+#
+# Which files count is in .github/human-review-paths. For those, the description
+# has to explain the approach (see .github/PULL_REQUEST_TEMPLATE.md), and then
+# one of the "encryption-review" environment's required reviewers approves the
+# `approve` job with "Review deployments" on the run's page.
+#
+# An environment rather than an approving review, because agents open pull
+# requests from a maintainer's own account: GitHub doesn't let authors approve
+# their own pull requests, and a review or label could come from an agent.
+#
+# Two settings in GitHub make this work, and neither is in this repository:
+#   - the environment "encryption-review", with required reviewers and with
+#     "Prevent self-review" off;
+#   - a ruleset on main that requires the check "Human review".
+#
+# This stops mistakes, not sabotage: on `pull_request`, GitHub runs the pull
+# request's own copy of this file. `pull_request_target` would run main's, but
+# GitHub blocks it in public repositories by default.
+
+on:
+  pull_request:
+    types:
+      [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+    # Only main. A pull request into another branch gets no result here, so that
+    # it can't carry one along when it is pointed at main later.
+    branches: [main]
+
+concurrency:
+  group: human-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  decide:
+    name: Does this need a person?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the environment's reviewers
+      checks: read # whether an earlier commit was approved
+      contents: read
+    outputs:
+      needed: ${{ steps.decide.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # main's list and script, so that a pull request can't exempt itself by
+      # editing them. The fallback is for the pull request that adds them.
+      - name: Take the rules from main
+        run: |
+          set -euo pipefail
+          for file in .github/human-review-paths .github/scripts/human-review.mjs; do
+            git show "HEAD^1:$file" > "$RUNNER_TEMP/${file##*/}" || cp "$file" "$RUNNER_TEMP/"
+          done
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATHS_FILE: ${{ runner.temp }}/human-review-paths
+        run: node "$RUNNER_TEMP/human-review.mjs"
+
+  approve:
+    name: A person approves
+    needs: decide
+    if: needs.decide.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: encryption-review
+      url: ${{ github.event.pull_request.html_url }}
+    steps:
+      - run: echo "Approved."
+
+  # The required check. It must never be skipped, because GitHub counts a skipped
+  # job as passed. For a draft it has another name, so that nothing has passed
+  # yet when the draft becomes ready for review. Also when the run was cancelled,
+  # mostly by a newer one for the same commit: its result must not stand next to
+  # the newer one's. `name` and REPLACED have to use the same condition.
+  human-review:
+    name: ${{ (needs.decide.result == 'cancelled' || needs.approve.result == 'cancelled') && 'Human review (replaced)' || github.event.pull_request.draft && 'Human review (draft)' || 'Human review' }}
+    needs: [decide, approve]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check the outcome
+        env:
+          REPLACED: ${{ needs.decide.result == 'cancelled' || needs.approve.result == 'cancelled' }}
+          DECIDE: ${{ needs.decide.result }}
+          NEEDED: ${{ needs.decide.outputs.needed }}
+          APPROVE: ${{ needs.approve.result }}
+        run: |
+          if [ "$REPLACED" = "true" ]; then
+            echo "Cancelled, so this says nothing."
+            exit 0
+          fi
+          if [ "$DECIDE" != "success" ]; then
+            echo "::error::Could not ask for approval. See the job 'Does this need a person?'."
+            exit 1
+          fi
+          if [ "$NEEDED" = "false" ]; then
+            echo "No approval needed."
+            exit 0
+          fi
+          if [ "$APPROVE" != "success" ]; then
+            echo "::error::Not approved (result: $APPROVE)."
+            exit 1
+          fi
+          echo "Approved by a person."
