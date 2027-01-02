@@ -52,6 +52,10 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
+      // The stand-in runner: `pnpm exec tsx contracts/runner/serve.ts`.
+      ...(process.env.LORE_UI_RUNNER
+        ? { "/api/v1/runner": { target: process.env.LORE_UI_RUNNER } }
+        : {}),
       "/api": { target: gatewayOrigin, changeOrigin: false },
     },
   },

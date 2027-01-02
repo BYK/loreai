@@ -16,6 +16,7 @@ export default defineConfig({
   test: {
     // Run all packages' tests
     include: [
+      "contracts/runner/test/**/*.test.ts",
       "packages/core/test/**/*.test.ts",
       // Fast, pure unit tests for the eval suite's own logic (scorers,
       // analysis). Heavy end-to-end evals live in *.eval.ts and run under
