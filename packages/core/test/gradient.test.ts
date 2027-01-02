@@ -3795,65 +3795,79 @@ describe("onIdleResume", () => {
     },
   );
 
-  test.each(["tail rewind", "middle trim", "first-prompt edit"] as const)(
-    "idle resume uses the correct layer after a %s",
-    (kind) => {
-      const sessionID = `idle-replay-${kind}`;
-      const projectPath = `/test/${sessionID}`;
-      const pid = ensureProject(projectPath);
-      setModelLimits({ context: 100_000, output: 4_000 });
-      const full = Array.from({ length: 5 }, (_, i) =>
-        makeMsg(
-          `replay-${i}`,
-          i % 2 === 0 ? "user" : "assistant",
-          `turn ${i}`,
-          sessionID,
-        ),
-      );
-      const send = (messages: typeof full) =>
-        transform({ messages, projectPath, sessionID });
+  test.each([
+    "tail rewind",
+    "rewind with a new prompt",
+    "middle trim",
+    "middle trim with renamed messages",
+    "first-prompt edit",
+  ] as const)("idle resume uses the correct layer after a %s", (kind) => {
+    const sessionID = `idle-replay-${kind}`;
+    const projectPath = `/test/${sessionID}`;
+    const pid = ensureProject(projectPath);
+    setModelLimits({ context: 100_000, output: 4_000 });
+    const full = Array.from({ length: 5 }, (_, i) =>
+      makeMsg(
+        `replay-${i}`,
+        i % 2 === 0 ? "user" : "assistant",
+        `turn ${i}`,
+        sessionID,
+      ),
+    );
+    const send = (messages: typeof full) =>
+      transform({ messages, projectPath, sessionID });
 
-      try {
-        expect(
-          send(kind === "first-prompt edit" ? full.slice(0, 1) : full).layer,
-        ).toBe(0);
-        let replay = full.slice(0, 3);
-        if (kind === "first-prompt edit") {
-          replay[0] = makeMsg("replay-edited", "user", "edited", sessionID);
-          expect(send(replay).layer).toBe(0);
-        } else if (kind === "middle trim") {
-          replay = [...full.slice(0, 2), full[4]];
-          // The trim can happen before the summary is ready or the cache goes cold.
-          expect(send(replay).layer).toBe(0);
-        }
-
-        const summary = "Summary of earlier work";
-        seedSummary(pid, sessionID, summary);
-        setLastTurnAtForTest(sessionID, Date.now() - 10 * 60_000);
-        expect(onIdleResume(sessionID, 5 * 60_000).triggered).toBe(true);
-        const resumed = send(replay);
-        const nextReplay = [
-          ...replay,
-          makeMsg("replay-new-a", "assistant", "new answer", sessionID),
+    try {
+      expect(
+        send(kind === "first-prompt edit" ? full.slice(0, 1) : full).layer,
+      ).toBe(0);
+      let replay = full.slice(0, 3);
+      if (kind === "first-prompt edit") {
+        replay[0] = makeMsg("replay-edited", "user", "edited", sessionID);
+        expect(send(replay).layer).toBe(0);
+      } else if (kind === "rewind with a new prompt") {
+        replay[2] = makeMsg("replay-branch", "user", "other way", sessionID);
+      } else if (kind === "middle trim with renamed messages") {
+        // Gateway IDs fold the index in, so every kept tail message gets an ID
+        // that was never seen before.
+        replay = [
+          ...full.slice(0, 1),
+          makeMsg("replay-moved-a", "assistant", "turn 3", sessionID),
+          makeMsg("replay-moved-u", "user", "turn 4", sessionID),
         ];
-        const next = send(nextReplay);
-        setLastTurnAtForTest(sessionID, Date.now() - 10 * 60_000);
-        expect(onIdleResume(sessionID, 5 * 60_000).triggered).toBe(true);
-        for (const result of [resumed, next, send(nextReplay)]) {
-          if (kind === "middle trim") {
-            expect(result.layer).toBe(1);
-            expect(result.distilledTokens).toBeGreaterThan(0);
-            expect(JSON.stringify(result.messages)).toContain(summary);
-          } else {
-            expect(result.layer).toBe(0);
-            expect(result.distilledTokens).toBe(0);
-          }
-        }
-      } finally {
-        db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+        expect(send(replay).layer).toBe(0);
+      } else if (kind === "middle trim") {
+        replay = [...full.slice(0, 2), full[4]];
+        // The trim can happen before the summary is ready or the cache goes cold.
+        expect(send(replay).layer).toBe(0);
       }
-    },
-  );
+
+      const summary = "Summary of earlier work";
+      seedSummary(pid, sessionID, summary);
+      setLastTurnAtForTest(sessionID, Date.now() - 10 * 60_000);
+      expect(onIdleResume(sessionID, 5 * 60_000).triggered).toBe(true);
+      const resumed = send(replay);
+      const nextReplay = [
+        ...replay,
+        makeMsg("replay-new-a", "assistant", "new answer", sessionID),
+      ];
+      const next = send(nextReplay);
+      setLastTurnAtForTest(sessionID, Date.now() - 10 * 60_000);
+      expect(onIdleResume(sessionID, 5 * 60_000).triggered).toBe(true);
+      for (const result of [resumed, next, send(nextReplay)]) {
+        if (kind.startsWith("middle trim")) {
+          expect(result.layer).toBe(1);
+          expect(result.distilledTokens).toBeGreaterThan(0);
+          expect(JSON.stringify(result.messages)).toContain(summary);
+        } else {
+          expect(result.layer).toBe(0);
+          expect(result.distilledTokens).toBe(0);
+        }
+      }
+    } finally {
+      db().query("DELETE FROM distillations WHERE project_id = ?").run(pid);
+    }
+  });
 
   test.each([0, 1])(
     "postIdleCompact at the cost cap + %i token keeps Layer 0 when Layer 1 would evict nothing",

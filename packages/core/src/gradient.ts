@@ -3139,9 +3139,21 @@ function hasHostHistoryLoss(
   const previous = sessState.lastRawMessageIDs;
   if (!previous || (sourceOffset > 0 && !omittedIDs)) return true;
   const expectedId = (i: number) => (i === 0 ? anchorMessageId : previous[i]);
+  if (omittedIDs?.some((id, i) => id !== expectedId(i))) return true;
+  const branch = messages.findIndex(
+    (m, i) => m.info.id !== expectedId(sourceOffset + i),
+  );
+  if (branch === -1) return false;
+  // A rewind usually continues with a new prompt: an unchanged head, then only
+  // unseen user messages. A middle trim also keeps assistant turns (or messages
+  // we have seen) after the gap.
+  // shortcut: a host that drops everything between the head and a new prompt
+  // looks the same; compare message content if such a host turns up.
   return (
-    Boolean(omittedIDs?.some((id, i) => id !== expectedId(i))) ||
-    messages.some((m, i) => m.info.id !== expectedId(sourceOffset + i))
+    sourceOffset + branch === 0 ||
+    messages
+      .slice(branch)
+      .some((m) => m.info.role !== "user" || previous.includes(m.info.id))
   );
 }
 
