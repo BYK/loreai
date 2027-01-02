@@ -1,5 +1,5 @@
 import { beforeEach, expect, it } from "vitest";
-import { ensureProject, loadForceMinLayer } from "../src/db";
+import { db, ensureProject, loadForceMinLayer } from "../src/db";
 import {
   transform,
   estimateMessages,
@@ -12,6 +12,8 @@ import {
   needsUrgentDistillation,
   calibrate,
   resetCalibration,
+  onIdleResume,
+  setLastTurnAtForTest,
 } from "../src/gradient";
 import type { LoreMessageWithParts } from "../src/types";
 
@@ -91,6 +93,63 @@ it("requires full source on budget expansion without consuming gradient state", 
     }),
   ).toThrow("Full source required: window_exhausted");
   expect(inspectSessionState(sid)).toEqual(before);
+});
+
+it("keeps checkpoint rewind evidence after an unpublished edit", () => {
+  const initial = transform({ messages, sessionID: sid, projectPath });
+  expect(initial.layer).toBe(1);
+  expect(initial.distilledTokens).toBe(0);
+  const offset = 300;
+  const edited = messages.slice();
+  edited[2] = {
+    ...edited[2],
+    info: { ...edited[2].info, id: "source-unpublished-edit" },
+  };
+  expect(
+    transform({ messages: edited, sessionID: sid, projectPath })
+      .distilledTokens,
+  ).toBe(0);
+  const appended = {
+    ...messages[0],
+    info: { ...messages[0].info, id: "source-append" },
+  };
+  const result = transform({
+    messages: [...messages.slice(offset), appended],
+    sessionID: sid,
+    projectPath,
+    sourceWindow: {
+      ...metadata(offset),
+      omittedMessageIDs: messages.slice(0, offset).map((m) => m.info.id),
+      previousWindowIDs: initial.messages.map((m) => m.info.id),
+    },
+  });
+  expect(result.layer).toBe(1);
+  expect(result.distilledTokens).toBe(0);
+
+  const pid = ensureProject(projectPath);
+  db()
+    .query(`INSERT INTO distillations (id, project_id, session_id, narrative,
+      facts, observations, source_ids, generation, token_count, archived, created_at)
+      VALUES ('source-rewind-summary', ?, ?, '', '[]', 'Older work', '[]', 0, 30, 0, 1)`)
+    .run(pid, sid);
+  try {
+    setLastTurnAtForTest(sid, Date.now() - 10 * 60_000);
+    expect(onIdleResume(sid, 5 * 60_000).triggered).toBe(true);
+    const replay = messages.slice(0, 3);
+    const rewound = transform({
+      messages: replay,
+      sessionID: sid,
+      projectPath,
+    });
+    expect(rewound.distilledTokens).toBe(0);
+    expect(rewound.messages.map((m) => m.info.id)).toEqual(
+      replay.map((m) => m.info.id),
+    );
+  } finally {
+    db()
+      .query("DELETE FROM distillations WHERE id = 'source-rewind-summary'")
+      .run();
+  }
 });
 
 it.each([2, 4] as const)(

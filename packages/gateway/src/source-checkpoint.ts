@@ -141,6 +141,11 @@ function valid(value: unknown, sessionID: string): value is Payload {
     Array.isArray(v.window.previousWindowIDs) &&
     v.window.previousWindowIDs.length <= SOURCE_WINDOW_MAX_MESSAGES + 16 &&
     v.window.previousWindowIDs.every((id) => typeof id === "string") &&
+    (v.window.omittedMessageIDs === undefined ||
+      (Array.isArray(v.window.omittedMessageIDs) &&
+        v.window.omittedMessageIDs.length === v.window.offset &&
+        v.window.omittedMessageIDs.length <= PREFIX_COUNTS &&
+        v.window.omittedMessageIDs.every((id) => typeof id === "string"))) &&
     Array.isArray(v.raw) &&
     v.raw.length === v.sourceCount - v.window.offset &&
     v.raw.length <= SOURCE_WINDOW_MAX_MESSAGES &&
@@ -497,6 +502,15 @@ export class SourceCheckpoint {
       )
         prefixTokens.push((prefixTokens.at(-1) ?? 0) + this.resolvedTokens[i]);
     }
+    // shortcut: bound replay IDs like token offsets; keep conservative rewind
+    // handling beyond this limit unless larger checkpoints warrant more space.
+    const omittedMessageIDs =
+      this.offset + cut <= PREFIX_COUNTS &&
+      (this.offset === 0 || this.base?.window.omittedMessageIDs)
+        ? (this.base?.window.omittedMessageIDs ?? []).concat(
+            this.raw.slice(0, cut).map((m) => m.info.id),
+          )
+        : undefined;
     const keep = new Set(retained.map((m) => m.info.id));
     this.next = {
       version: this.version,
@@ -514,6 +528,7 @@ export class SourceCheckpoint {
           this.resolvedTokens.slice(0, cut).reduce((a, b) => a + b, 0),
         prefixTokens,
         previousWindowIDs: [...selected],
+        omittedMessageIDs,
       },
       toolIds: toolIds.bits.toString("base64"),
       ...(this.version === CONTEXT_VERSION
