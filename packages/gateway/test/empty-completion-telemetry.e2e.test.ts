@@ -359,9 +359,10 @@ describe("upstream finish_reason error", () => {
       expect(response.status).toBe(200);
       await response.text();
       await settled();
-      const before = harness.queryDB(
-        "SELECT session_id, header_session_id FROM session_state",
-      );
+      const before = harness.queryDB<{
+        session_id: string;
+        header_session_id: string;
+      }>("SELECT session_id, header_session_id FROM session_state");
       expect(before).toHaveLength(1);
       await harness.restartPipeline();
       setUpstreamInterceptor(
@@ -383,10 +384,14 @@ describe("upstream finish_reason error", () => {
       );
       expect(response.status).toBe(502);
       const errorBody = await response.text();
-      expect(errorBody).toContain("gpt-4o-mini");
-      expect(errorBody).toContain("finish_reason: error");
-      if (detail) expect(errorBody).toContain(detail);
+      expect(errorBody).toContain("Upstream response ended with an error");
+      // Provider diagnostics must not reach the client on this path.
+      if (detail) expect(errorBody).not.toContain(detail);
       await settled();
+      // Two earlier turns (5 in, 1 out each) plus the failed one, which is billed.
+      expect(getSessionCosts(before[0].session_id)?.conversation).toMatchObject(
+        { inputTokens: 15, outputTokens: 1639, turns: 3 },
+      );
       expect(
         harness.queryDB(
           "SELECT session_id, header_session_id FROM session_state",
