@@ -6,8 +6,10 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const ENVIRONMENT = "encryption-review";
-/** The check that the branch rules require. Also the last job in the workflow. */
+/** The check that the branch rules require: the last job in the workflow. */
 export const CHECK_NAME = "Human review";
+/** The job that only runs once a person has approved. */
+export const APPROVAL_NAME = "A person approves";
 /** GitHub Actions' app id, so that nobody else's check of that name counts. */
 const ACTIONS_APP_ID = 15368;
 
@@ -110,19 +112,21 @@ export function hasReviewers(environment) {
 }
 
 /**
- * The newest earlier commit of this pull request that passed this check, if the protected
- * files are still the same as in it. It saves a second approval after an unrelated push.
+ * The newest commit of this pull request that a person approved, if the protected files
+ * are still the same as in it. It saves a second approval after an unrelated push.
  */
-export async function alreadyApproved(commits, unchangedSince, passed) {
+export async function alreadyApproved(commits, unchangedSince, approved) {
   for (const sha of commits) {
-    if (unchangedSince(sha) && (await passed(sha))) return sha;
+    if (unchangedSince(sha) && (await approved(sha))) return sha;
   }
   return null;
 }
 
-async function passedCheck(sha) {
+// Not CHECK_NAME: that one also passes where nothing needed approval, for example before
+// a file was added to the list.
+async function approvedByPerson(sha) {
   const query = new URLSearchParams({
-    check_name: CHECK_NAME,
+    check_name: APPROVAL_NAME,
     app_id: String(ACTIONS_APP_ID),
     filter: "all",
     per_page: "100",
@@ -175,10 +179,12 @@ async function main() {
   const approved = await alreadyApproved(
     commits.filter(Boolean),
     (sha) => protectedChanges(sha, pr.head.sha, pathspecs).length === 0,
-    passedCheck,
+    approvedByPerson,
   );
   if (approved) {
-    summary(`These files have not changed since ${approved}, which passed.`);
+    summary(
+      `These files have not changed since a person approved ${approved}.`,
+    );
     needsApproval(false);
     return;
   }

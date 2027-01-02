@@ -73,7 +73,8 @@ jobs:
             # mutation-crypto judges it by.
             crypto:
               - 'packages/core/src/crypto/**'
-              - 'packages/core/test/crypto.test.ts'
+              - 'packages/core/test/crypto*.test.ts'
+              - 'packages/core/test/stored-formats.test.ts'
               - 'packages/core/test/keystore*.test.ts'
               - 'packages/core/test/team-keys.test.ts'
               - 'stryker*.config.mjs'

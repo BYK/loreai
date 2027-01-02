@@ -1,4 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import {
+  generateDek,
+  generateIdentityKeypair,
+  wrapDekAuthenticated,
+  wrapDekForMember,
+} from "../src/crypto";
 import { db } from "../src/db";
 import { keystore, syncData } from "../src/index";
 
@@ -250,4 +256,92 @@ describe("keystore — local-only invariant", () => {
     // account_escrow are ciphertext and DO become synced in C-3.
     expect(synced).not.toContain("account_identity");
   });
+});
+
+describe("keystore — which personal keys it takes from the server", () => {
+  const ME = "me";
+  const made = (keyEpoch: number, by = keystore.getAccountIdentity()) =>
+    wrapDekAuthenticated(
+      by,
+      keystore.getAccountIdentity().publicKey,
+      generateDek(),
+      { scopeId: ME, memberUserId: ME, keyEpoch },
+    );
+  const unproven = () =>
+    wrapDekForMember(keystore.getAccountIdentity().publicKey, generateDek());
+
+  it("takes anything while it has no key of its own for that epoch", async () => {
+    expect(keystore.holdsOwnScopeKey(ME, ME, 0)).toBe(false);
+    const wrapped = await unproven();
+    expect(await keystore.acceptsRemoteScopeKey(ME, ME, 0, wrapped)).toBe(true);
+
+    await keystore.getScopeKey(ME);
+    expect(keystore.holdsOwnScopeKey(ME, ME, 0)).toBe(true);
+    expect(keystore.holdsOwnScopeKey(ME, ME, 1)).toBe(false);
+    expect(await keystore.acceptsRemoteScopeKey(ME, ME, 1, wrapped)).toBe(true);
+  });
+
+  it("replaces its own key only with another that this account made", async () => {
+    await keystore.getScopeKey(ME);
+    const accepts = (wrapped: Uint8Array) =>
+      keystore.acceptsRemoteScopeKey(ME, ME, 0, wrapped);
+    expect(await accepts(await made(0))).toBe(true);
+    expect(await accepts(await unproven())).toBe(false);
+    expect(await accepts(await made(0, generateIdentityKeypair()))).toBe(false);
+    expect(await accepts(await made(1))).toBe(false); // made for another epoch
+
+    const own = await made(0);
+    simulateFreshDevice(); // can't tell without the account key
+    expect(await accepts(own)).toBe(false);
+  });
+
+  it("a key shared with someone else is not a personal one", async () => {
+    keystore.putWrappedScopeKey(ME, "other", await made(0), 0, 1);
+    expect(keystore.holdsOwnScopeKey(ME, "other", 0)).toBe(false);
+  });
+
+  it("reads with an unproven key, but never seals with one", async () => {
+    keystore.putWrappedScopeKey(ME, ME, await unproven(), 3, 1);
+    const keys = await keystore.loadPersonalScopeKeys(ME);
+    expect([...keys.deks.keys()]).toEqual([3]);
+    expect(keys.sealingEpoch).toBeNull();
+    await expect(keystore.getScopeKey(ME)).rejects.toThrow(
+      keystore.ScopeKeyUnavailable,
+    );
+    expect(keystore.scopeKeyEpochs(ME)).toEqual([3]);
+    expect(keystore.currentScopeEpoch(ME)).toBe(3);
+    expect(keystore.currentScopeEpoch("nobody")).toBe(0);
+  });
+
+  it("reports signs that a personal key was exposed", async () => {
+    await keystore.getScopeKey(ME);
+    expect(keystore.personalKeyWarnings(ME)).toEqual({
+      sharedWith: [],
+      foreignEpochs: [],
+    });
+    // Old personal keys were unproven too, but only ever at epoch 0.
+    keystore.putWrappedScopeKey(ME, ME, await unproven(), 0, 1);
+    keystore.putWrappedScopeKey(ME, ME, await made(1), 1, 1);
+    keystore.putWrappedScopeKey(ME, ME, await unproven(), 2, 1);
+    keystore.putWrappedScopeKey(ME, "other", await unproven(), 0, 1);
+    keystore.putWrappedScopeKey(ME, "other", await unproven(), 1, 1);
+    expect(keystore.personalKeyWarnings(ME)).toEqual({
+      sharedWith: ["other"],
+      foreignEpochs: [2],
+    });
+  });
+});
+
+describe("keystore — damaged escrow", () => {
+  it.each(["salt", "kdf_t", "kdf_m", "kdf_p", "wrapped"])(
+    "doesn't unlock with a recovery code when %s is missing",
+    (part) => {
+      keystore.setPassphrase("pass", { recoveryCode: "code", params: FAST });
+      db().exec(`UPDATE account_escrow SET recovery_${part} = NULL`);
+      simulateFreshDevice();
+      expect(keystore.unlockWithRecoveryCode("code")).toBe(false);
+      expect(keystore.hasAccountIdentity()).toBe(false);
+      expect(keystore.unlockWithPassphrase("pass")).toBe(true);
+    },
+  );
 });

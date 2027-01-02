@@ -461,3 +461,49 @@ describe("wrapTeamKeys", () => {
     ).rejects.toThrow(/current key is missing/);
   });
 });
+
+describe("without a key that can vouch", () => {
+  it("neither proves, invites nor passes keys on", async () => {
+    const keys = await teamKeys.loadTeamKeys(TEAM, A);
+    expect(keys).toMatchObject({ sealingEpoch: null, vouchingEpoch: null });
+    const message = /no confirmed key for the team/;
+    const member = teammateMember();
+    expect(() => teamKeys.proveMember(TEAM, keys, member)).toThrow(message);
+    await expect(
+      teamKeys.makeInvite(TEAM, keys, { offline: false }),
+    ).rejects.toThrow(message);
+    await expect(
+      teamKeys.wrapCurrentTeamKeys(TEAM, keys, member),
+    ).rejects.toThrow(message);
+  });
+});
+
+describe("remembered teammates", () => {
+  const teammates = () =>
+    teamKeys
+      .confirmedTeammates(TEAM)
+      .map(({ userId, given }) => [userId, given]);
+
+  it("notes who was given which key, except for strangers and ourselves", async () => {
+    teamKeys.confirmKey(TEAM, B, teammate.publicKey);
+    expect(teammates()).toEqual([[B, null]]);
+    teamKeys.markKeyGiven(TEAM, "stranger", 0);
+    const prepared = await teamKeys.prepareTeamKey(TEAM, 4, new Map(), [
+      adminMember(),
+      teammateMember(),
+    ]);
+    teamKeys.confirmKey(TEAM, A, admin.publicKey);
+    await teamKeys.storeTeamKey(A, prepared);
+    expect(teammates()).toEqual([
+      [A, null],
+      [B, 4],
+    ]);
+  });
+
+  it("forgets one who was removed, and only them", () => {
+    teamKeys.confirmKey(TEAM, A, admin.publicKey);
+    teamKeys.confirmKey(TEAM, B, teammate.publicKey);
+    teamKeys.forgetTeammate(TEAM, B);
+    expect(teammates()).toEqual([[A, null]]);
+  });
+});

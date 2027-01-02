@@ -18,6 +18,10 @@ packages/gateway/src/team-actions.ts
 packages/gateway/src/promotions.ts
 packages/gateway/src/supabase.ts
 
+# Stored formats (these files come with #2202)
+contracts/**
+packages/core/src/session-record.ts
+
 # The server's tables, access rules and functions
 supabase/migrations/**
 supabase/functions/**
@@ -26,5 +30,6 @@ supabase/functions/**
 .github/human-review-paths
 .github/scripts/human-review.mjs
 .github/workflows/human-review.yml
+packages/core/test/crypto-examples.test.ts
 packages/gateway/test/marker-phrase.integration.test.ts
 stryker.crypto.config.mjs

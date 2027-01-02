@@ -11,7 +11,10 @@ import base from "./stryker.config.mjs";
 export default {
   ...base,
   vitest: { configFile: "vitest.mutation.crypto.config.ts" },
+  concurrency: 4, // as many as a CI machine has cores; about 6 minutes
   mutate: ["packages/core/src/crypto/*.ts"],
   htmlReporter: { fileName: "reports/mutation-crypto/index.html" },
+  // Measured: 94.26% on 2027-01-02. Raise it when the score rises, never lower it.
+  thresholds: { high: 95, low: 92, break: 92 },
   jsonReporter: { fileName: "reports/mutation-crypto/mutation.json" },
 };

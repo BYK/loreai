@@ -12,6 +12,8 @@ export default defineConfig({
   test: {
     include: [
       "packages/core/test/crypto.test.ts",
+      "packages/core/test/crypto-examples.test.ts",
+      "packages/core/test/stored-formats.test.ts", // comes with #2202
       "packages/core/test/keystore.test.ts",
       "packages/core/test/keystore-sync.test.ts",
       "packages/core/test/team-keys.test.ts",

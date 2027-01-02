@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read # the environment's reviewers
-      checks: read # whether an earlier commit passed
+      checks: read # whether an earlier commit was approved
       contents: read
     outputs:
       needed: ${{ steps.decide.outputs.needed }}
