@@ -8160,14 +8160,15 @@ describe("streamResponsesRecallAware", () => {
   });
 
   test.each([
-    { failure: "unmetered", usage: undefined },
+    { failure: "unmetered", usage: undefined, accepted: false },
     {
       failure: "over-budget",
       usage: { input_tokens: 970_000, output_tokens: 1 },
+      accepted: true,
     },
   ])(
-    "never accepts recall persistence after an $failure expanded final answer",
-    async ({ failure, usage }) => {
+    "settles an $failure expanded final answer (accepted=$accepted)",
+    async ({ failure, usage, accepted }) => {
       const commit = vi.fn();
       const rollback = vi.fn();
       const onTransactionReady = vi.fn();
@@ -8202,6 +8203,15 @@ describe("streamResponsesRecallAware", () => {
       );
 
       const output = await drain(client);
+      if (accepted) {
+        // The answer is complete and paid for, so it is delivered as usual.
+        expect(output).not.toContain(PUBLIC_RECALL_ERROR);
+        expect(output).toContain(`${failure} answer`);
+        expect(output).toContain("response.completed");
+        expect(onComplete).toHaveBeenCalledWith(expect.anything(), true);
+        expect(rollback).not.toHaveBeenCalled();
+        return;
+      }
       expect(output).toContain(PUBLIC_RECALL_ERROR);
       expect(output).not.toContain(`${failure} answer`);
       expect(output).not.toContain("response.completed");

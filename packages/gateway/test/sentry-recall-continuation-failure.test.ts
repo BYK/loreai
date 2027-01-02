@@ -43,7 +43,7 @@ describe("setupRecallContinuationFailureCapture", () => {
     setRecallContinuationFailureHook(undefined);
   });
 
-  it.each(["follow_up_failed", "follow_up_budget_exceeded"] as const)(
+  it.each(["follow_up_failed", "depth_exhausted"] as const)(
     "captures one fixed event containing only the allowlisted category %s",
     (category) => {
       setupRecallContinuationFailureCapture();

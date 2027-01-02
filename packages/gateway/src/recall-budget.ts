@@ -72,6 +72,8 @@ export class RecallChainBudget {
   private readonly allowExpandedContext: boolean;
   private principalModel: string | undefined;
   private invalidContinuation = false;
+  private refusedRecall = false;
+  private implausiblePrincipal = false;
 
   constructor(options: RecallBudgetOptions = {}) {
     this.maxExecutions = options.maxExecutions ?? MAX_RECALL_EXECUTIONS;
@@ -132,6 +134,8 @@ export class RecallChainBudget {
       validTokens(usage.outputTokens) +
       validTokens(usage.cacheReadInputTokens) +
       validTokens(usage.cacheCreationInputTokens);
+    // No real call reports this much, so its usage can't be trusted.
+    this.implausiblePrincipal = principalTokens > MAX_RECALL_ADDITIONAL_TOKENS;
     // A routed provider can answer with a different, narrower model. Only
     // matching principal identity can separate its charge from recall spending.
     const matchesModel =
@@ -185,6 +189,28 @@ export class RecallChainBudget {
     this.reservedItems += maxDeliveredItems;
     this.itemReservations.push(maxDeliveredItems);
     return undefined;
+  }
+
+  /**
+   * Decide what to do with a recall that `admit` refused, or that the model
+   * made although it was told to finish.
+   *
+   * Breaking the reply would make the client retry the whole turn, which costs
+   * far more than one last call. So the turn's first recall still runs when only
+   * tokens ran out (one follow-up costs the same with or without results), and
+   * one later recall is answered without searching. Each leads to a final
+   * call, so a turn can go over its budget by two calls at most.
+   */
+  admitOverBudget(): "run" | "refuse" | undefined {
+    if (this.invalidContinuation || this.implausiblePrincipal) return undefined;
+    if (this.stop === "tokens" && this.executions === 0) {
+      this.executions++;
+      return "run";
+    }
+    if (this.refusedRecall) return undefined;
+    this.refusedRecall = true;
+    this.setStop("execution");
+    return "refuse";
   }
 
   /** Account each additional provider call; missing values remain conservatively zero. */
@@ -306,14 +332,13 @@ export class RecallChainBudget {
     return this.stop;
   }
 
-  /** A full final or recovery call may finish exactly at the ceiling, never above it. */
-  exceedsTokenCeiling(): boolean {
-    return this.totalTokens() > this.maxTokens;
-  }
-
-  /** A stopped chain may recover only when separate calls were metered and fit their model. */
+  /**
+   * False once a separately budgeted call was unmetered, came from another
+   * model, or did not fit it. Passing the token ceiling does not count: the call
+   * is already paid for, and no further recall is admitted.
+   */
   canRecover(): boolean {
-    return !this.invalidContinuation && !this.exceedsTokenCeiling();
+    return !this.invalidContinuation;
   }
 
   snapshot(): {

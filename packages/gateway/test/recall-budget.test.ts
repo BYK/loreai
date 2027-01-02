@@ -122,7 +122,7 @@ describe("RecallChainBudget", () => {
     expect(impossible.admit(1)).toBe("tokens");
   });
 
-  test("allows a final call at the expanded ceiling but rejects any excess", () => {
+  test("keeps a metered answer that lands over the expanded ceiling, but admits no more recalls", () => {
     const budget = new RecallChainBudget({ modelContextTokens: 1_000_000 });
     expect(
       budget.recordPrincipalUsage(
@@ -139,15 +139,39 @@ describe("RecallChainBudget", () => {
         true,
       ),
     ).toBe("tokens");
-    expect(budget.exceedsTokenCeiling()).toBe(false);
     expect(budget.canRecover()).toBe(true);
     budget.recordContinuationUsage(
       { inputTokens: 1, outputTokens: 0 },
       "large",
       true,
     );
-    expect(budget.exceedsTokenCeiling()).toBe(true);
-    expect(budget.canRecover()).toBe(false);
+    expect(budget.canRecover()).toBe(true);
+    expect(budget.admit(1)).toBe("tokens");
+  });
+
+  test("runs the first recall over budget, refuses one more, then stops", () => {
+    const budget = new RecallChainBudget();
+    budget.recordPrincipalUsage(
+      { inputTokens: 216_000, outputTokens: 10 },
+      { actualModel: "large" },
+      true,
+    );
+    expect(budget.admit(1)).toBe("tokens");
+    expect(budget.admitOverBudget()).toBe("run");
+    expect(budget.mustFinalizeNext()).toBe(true);
+    expect(budget.admitOverBudget()).toBe("refuse");
+    expect(budget.admitOverBudget()).toBeUndefined();
+  });
+
+  test("never goes over budget after an invalid continuation", () => {
+    const budget = new RecallChainBudget({ modelContextTokens: 1_000_000 });
+    budget.recordPrincipalUsage(
+      { inputTokens: 240_000, outputTokens: 1 },
+      { expectedModel: "large", actualModel: "large" },
+      true,
+    );
+    budget.recordContinuationUsage({ inputTokens: 10 }, "small", true);
+    expect(budget.admitOverBudget()).toBeUndefined();
   });
 
   test("never recovers with an unmetered or switched expanded continuation", () => {
@@ -168,7 +192,6 @@ describe("RecallChainBudget", () => {
           completeUsage,
         ),
       ).toBe("tokens");
-      expect(budget.exceedsTokenCeiling()).toBe(false);
       expect(budget.canRecover()).toBe(false);
     }
   });
@@ -190,7 +213,6 @@ describe("RecallChainBudget", () => {
         true,
       ),
     ).toBe("tokens");
-    expect(budget.exceedsTokenCeiling()).toBe(false);
     expect(budget.canRecover()).toBe(false);
     expect(budget.snapshot().inputTokens).toBe(300_000);
   });
@@ -279,7 +301,6 @@ describe("RecallChainBudget", () => {
           completeUsage,
         ),
       ).toBe("tokens");
-      expect(budget.exceedsTokenCeiling()).toBe(false);
       expect(budget.canRecover()).toBe(false);
       expect(budget.admit(1)).toBe("tokens");
     },

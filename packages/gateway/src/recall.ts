@@ -2236,6 +2236,31 @@ function reportRecallExecutionFailure(): void {
   );
 }
 
+/** Answer a recall without searching, because its turn has no budget left. */
+export function refuseRecall(
+  block: GatewayToolUseBlock,
+): Awaited<ReturnType<typeof executeRecall>> {
+  try {
+    return {
+      result: RECALL_REFUSED_TEXT,
+      input: parseRecallInput(block),
+      valid: true,
+      coverage: [],
+    };
+  } catch {
+    reportRecallExecutionFailure();
+    return {
+      result: RECALL_REFUSED_TEXT,
+      input: { query: "" },
+      valid: false,
+      coverage: [],
+    };
+  }
+}
+
+export const RECALL_REFUSED_TEXT =
+  "This recall was not run, because the recall budget for this turn is used up.";
+
 export async function executeRecall(
   block: GatewayToolUseBlock,
   projectPath: string,

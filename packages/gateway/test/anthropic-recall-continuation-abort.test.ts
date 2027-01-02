@@ -29,6 +29,7 @@ import {
 import {
   executeRecall,
   MAX_RECALL_DEPTH,
+  RECALL_REFUSED_TEXT,
   RECALL_TOOL_NAME,
 } from "../src/recall";
 import { FOREGROUND_REQUEST_TIMEOUT_MS } from "../src/sse-inactivity";
@@ -112,6 +113,38 @@ function recallOnlyResponse(inputTokens = 1): Response {
       event("content_block_stop", { index: 0 }) +
       event("message_delta", {
         delta: { stop_reason: "tool_use", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      }) +
+      event("message_stop", {}),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function textResponse(text: string, inputTokens: number): Response {
+  return new Response(
+    event("message_start", {
+      message: {
+        id: "msg_answer",
+        type: "message",
+        role: "assistant",
+        model: "claude-test",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: inputTokens, output_tokens: 0 },
+      },
+    }) +
+      event("content_block_start", {
+        index: 0,
+        content_block: { type: "text", text: "" },
+      }) +
+      event("content_block_delta", {
+        index: 0,
+        delta: { type: "text_delta", text },
+      }) +
+      event("content_block_stop", { index: 0 }) +
+      event("message_delta", {
+        delta: { stop_reason: "end_turn", stop_sequence: null },
         usage: { output_tokens: 1 },
       }) +
       event("message_stop", {}),
@@ -435,62 +468,61 @@ test.each([
   },
 );
 
-test("a completed proxy continuation reports its budget rejection instead of a generic stream error", async () => {
-  installProductiveRecallMock();
-  const diagnostics = vi.spyOn(log, "error").mockImplementation(() => {});
-  const progress = vi.spyOn(log, "info").mockImplementation(() => {});
-  const failures: RecallContinuationFailureCategory[] = [];
-  setRecallContinuationFailureHook((category) => failures.push(category));
-  const completed = vi.fn();
-  const failed = vi.fn();
-  const committed = vi.fn();
-  setRecallPersistenceCommitObserverForTest(committed);
-  setUpstreamInterceptor(async () => recallOnlyResponse(70_000));
-  const req = request();
-  const state = sessionState();
-  const downstream = buildStreamingResponse(
-    recallOnlyResponse(70_000),
-    completed,
-    {
-      clientMessages: req.messages,
-      modifiedReq: req,
-      config: loadLocalConfig(),
-      sessionState: state,
-      cacheOptions: { cacheConversation: false },
-      clientSpeaksAnthropic: true,
-      // Custom upstream destinations cannot borrow a canonical model's limits.
-      modelContextTokens: 128_000,
-      allowExpandedContext: false,
-      expectedPrincipalModel: req.model,
-      onFailure: failed,
-    },
-  );
+test.each([70_000, 216_000])(
+  "a custom upstream's recall still finishes when the session has %i tokens",
+  async (inputTokens) => {
+    installProductiveRecallMock();
+    const failures: RecallContinuationFailureCategory[] = [];
+    setRecallContinuationFailureHook((category) => failures.push(category));
+    const completed = vi.fn();
+    const failed = vi.fn();
+    // The model keeps asking for recalls: the first one runs, the second is
+    // refused, and the answer to that refusal ends the turn.
+    const answer = "Finished using available results.";
+    const bodies: string[] = [];
+    setUpstreamInterceptor(async (upstream) => {
+      bodies.push(JSON.stringify(upstream));
+      return bodies.length === 1
+        ? recallOnlyResponse(inputTokens)
+        : textResponse(answer, inputTokens);
+    });
+    const req = request();
+    const downstream = buildStreamingResponse(
+      recallOnlyResponse(inputTokens),
+      completed,
+      {
+        clientMessages: req.messages,
+        modifiedReq: req,
+        config: loadLocalConfig(),
+        sessionState: sessionState(),
+        cacheOptions: { cacheConversation: false },
+        clientSpeaksAnthropic: true,
+        // Custom upstream destinations cannot borrow a canonical model's limits.
+        modelContextTokens: 128_000,
+        allowExpandedContext: false,
+        expectedPrincipalModel: req.model,
+        onFailure: failed,
+      },
+    );
 
-  await expect(downstream.text()).rejects.toThrow("SSE stream read failed");
-  expect(progress.mock.calls.map(([message]) => message).join("\n")).toContain(
-    "recall follow-up stream complete (depth=1)",
-  );
-  expect(diagnostics).toHaveBeenCalledWith(
-    expect.stringContaining(
-      'streaming pipeline error {"phase":"follow_up_validation","category":"follow_up_budget_exceeded"',
-    ),
-  );
-  const diagnostic = diagnostics.mock.calls
-    .map(([message]) => String(message))
-    .join("\n");
-  expect(diagnostic).toContain('"budgetTokens":128000');
-  expect(diagnostic).toContain('"spentTokens":140002');
-  expect(diagnostic).toContain('"budgetStop":"tokens"');
-  expect(failures).toEqual(["follow_up_budget_exceeded"]);
-  expect(completed).not.toHaveBeenCalled();
-  expect(failed).toHaveBeenCalledTimes(1);
-  expect(failed.mock.calls[0][0].usage).toMatchObject({
-    inputTokens: 140_000,
-    outputTokens: 2,
-  });
-  expect(committed).not.toHaveBeenCalled();
-  expect(state.recallStore.size).toBe(0);
-});
+    const received = await downstream.text();
+    expect(received).toContain(answer);
+    const count = (name: string) =>
+      received.split("\n").filter((line) => line === `event: ${name}`).length;
+    expect(count("message_stop")).toBe(count("message_start"));
+    expect(count("content_block_stop")).toBe(count("content_block_start"));
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).not.toContain(RECALL_REFUSED_TEXT);
+    expect(bodies[1]).toContain(RECALL_REFUSED_TEXT);
+    expect(mockedRecall).toHaveBeenCalledTimes(1);
+    expect(failures).toEqual([]);
+    expect(failed).not.toHaveBeenCalled();
+    expect(completed).toHaveBeenCalledTimes(1);
+    expect(completed.mock.calls[0][0].usage).toMatchObject({
+      inputTokens: 3 * inputTokens,
+    });
+  },
+);
 
 test.each([false, true])(
   "follow-up transport diagnostics retain only allowlisted cause codes (noStore=%s)",
@@ -887,9 +919,12 @@ test.each(["fetch", "http"] as const)(
 
 test.each([
   { inputTokens: 900_000, accepted: true },
-  { inputTokens: 970_000, accepted: false },
+  // Over the 960,000 budget, but complete and paid for.
+  { inputTokens: 970_000, accepted: true },
+  // More than the model can hold, so the usage can't be real.
+  { inputTokens: 1_000_001, accepted: false },
 ])(
-  "an expanded Anthropic recall enforces its final answer ceiling at $inputTokens tokens",
+  "an expanded Anthropic recall settles a final answer of $inputTokens tokens",
   async ({ inputTokens, accepted }) => {
     installProductiveRecallMock();
     const answer = "metered continuation text";
@@ -1090,15 +1125,14 @@ describe.each([true, false])(
         // on error and can hide a success terminal already delivered to a client.
         expect(received).not.toContain('"stop_reason":"max_tokens"');
         expect(received.match(/^event: message_delta$/gm) ?? []).toHaveLength(
-          clientSpeaksAnthropic ? MAX_RECALL_DEPTH * 2 : 0,
+          clientSpeaksAnthropic ? calls * 2 : 0,
         );
         expect(received.match(/^event: message_stop$/gm) ?? []).toHaveLength(
-          clientSpeaksAnthropic ? MAX_RECALL_DEPTH * 2 : 0,
+          clientSpeaksAnthropic ? calls * 2 : 0,
         );
         expect(completed).not.toHaveBeenCalled();
         expect(failed).toHaveBeenCalledTimes(1);
-        const tokens =
-          mode === "recall" ? MAX_RECALL_DEPTH + 1 : MAX_RECALL_DEPTH;
+        const tokens = mode === "recall" ? calls + 1 : calls;
         expect(failed.mock.calls[0][0].usage).toMatchObject({
           inputTokens:
             mode !== "recall" && mode !== "http-error"
@@ -1110,7 +1144,8 @@ describe.each([true, false])(
               : tokens,
         });
       }
-      expect(calls).toBe(MAX_RECALL_DEPTH);
+      // A recall after the final note is refused once before the turn fails.
+      expect(calls).toBe(MAX_RECALL_DEPTH + (mode === "recall" ? 1 : 0));
       expect(mockedRecall).toHaveBeenCalledTimes(MAX_RECALL_DEPTH);
     });
   },

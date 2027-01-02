@@ -530,6 +530,8 @@ import {
   serializeRecallStore,
   addRecallStoreEntry,
   deserializeRecallStore,
+  refuseRecall,
+  RECALL_REFUSED_TEXT,
   recallAnchorContext,
 } from "./recall";
 import { upstreamFetch } from "./fetch";
@@ -7749,6 +7751,42 @@ function canonicalModelRouteProviderID(
   );
 }
 
+const STANDARD_INFERENCE_PATHS = new Set([
+  "/messages",
+  "/v1/messages",
+  "/chat/completions",
+  "/v1/chat/completions",
+  "/responses",
+  "/v1/responses",
+]);
+
+/** The OpenCode and Pi plugins always name the upstream they intercepted. When
+ * that is the provider's own address and endpoint, the request goes exactly
+ * where a headerless one would. Any other address stays unidentified. */
+function canonicalHeaderRouteProviderID(
+  route: ResolvedRequestUpstreamRoute,
+): string | undefined {
+  const { providerID, providerRoute, headerUpstream, headerUpstreamPath } =
+    route;
+  if (!providerID || !headerUpstream) return undefined;
+  const canonicalBase = providerRoute?.url
+    ? normalizeUpstreamBase(providerRoute.url)
+    : undefined;
+  const base = normalizeUpstreamBase(headerUpstream);
+  const ownAddress =
+    (base !== undefined && base === canonicalBase) ||
+    (providerID === "github-copilot" &&
+      isGitHubCopilotUpstreamBase(headerUpstream));
+  if (!ownAddress) return undefined;
+  if (headerUpstreamPath === undefined) return providerID;
+  const prefix = new URL(headerUpstream).pathname.replace(/\/$/, "");
+  const path = headerUpstreamPath.split("?")[0];
+  return path.startsWith(prefix) &&
+    STANDARD_INFERENCE_PATHS.has(path.slice(prefix.length))
+    ? providerID
+    : undefined;
+}
+
 /** The built-in ChatGPT Codex endpoint serves OpenAI models even when the
  * fetch interceptor supplies its explicit upstream URL. A different path,
  * protocol, or destination cannot borrow OpenAI's context window. */
@@ -9491,6 +9529,7 @@ export function buildStreamingResponse(
             let currentBlockOffset = warningOffset; // accumulates across iterations
             let currentModifiedReq = recallContext.modifiedReq;
             let recallDepth = 0;
+            let recallAfterFinalRound = false;
             let continuationUsageComplete = false;
             let cumulativeUsage = { ...(currentResp.usage ?? ZERO_USAGE) };
             const recallBudget = new RecallChainBudget({
@@ -9565,28 +9604,34 @@ export function buildStreamingResponse(
               ) {
                 throw new RecallContinuationFailure("parallel_recall");
               }
-              const admission = recallBudget.admit(
-                recallItemReservation(recallBlock.input),
-              );
-              if (admission) {
-                logRecallBudgetStop(admission);
+              const admission = recallAfterFinalRound
+                ? "execution"
+                : recallBudget.admit(recallItemReservation(recallBlock.input));
+              if (admission) logRecallBudgetStop(admission);
+              const overBudget = admission
+                ? recallBudget.admitOverBudget()
+                : "run";
+              if (!overBudget)
                 throw new RecallContinuationFailure("depth_exhausted");
-              }
               recallDepth++;
               const recallExecution = await promiseAgainstAbort(
                 () =>
                   withTenant(
                     recallContext.sessionState.storageTenantId ?? "",
-                    () =>
-                      executeRecall(
-                        recallBlock,
-                        recallContext.sessionState.projectPath,
-                        recallContext.sessionState.sessionID,
-                        getLLMClient(recallContext.config),
-                        alreadyInLtmIds.size > 0 ? alreadyInLtmIds : undefined,
-                        streamSignal,
-                        recallPersistence!.deferTransfer,
-                      ),
+                    async () =>
+                      overBudget === "refuse"
+                        ? refuseRecall(recallBlock)
+                        : executeRecall(
+                            recallBlock,
+                            recallContext.sessionState.projectPath,
+                            recallContext.sessionState.sessionID,
+                            getLLMClient(recallContext.config),
+                            alreadyInLtmIds.size > 0
+                              ? alreadyInLtmIds
+                              : undefined,
+                            streamSignal,
+                            recallPersistence!.deferTransfer,
+                          ),
                   ),
                 streamSignal,
               );
@@ -10039,16 +10084,14 @@ export function buildStreamingResponse(
               ) {
                 throw new RecallContinuationFailure("follow_up_failed");
               }
-              if (recallBudget.exceedsTokenCeiling())
-                throw new RecallContinuationFailure(
-                  "follow_up_budget_exceeded",
-                );
               if (!recallBudget.canRecover())
                 throw new RecallContinuationFailure("follow_up_failed");
               if (finalRecallRound || continuationStopReason) {
-                if (contAccum.hasRecall())
-                  throw new RecallContinuationFailure("depth_exhausted");
-                if (!isUsableRecallContinuation(continuationResp))
+                recallAfterFinalRound = contAccum.hasRecall();
+                if (
+                  !recallAfterFinalRound &&
+                  !isUsableRecallContinuation(continuationResp)
+                )
                   throw new RecallContinuationFailure("follow_up_failed");
               }
 
@@ -10058,11 +10101,7 @@ export function buildStreamingResponse(
               }
 
               // Check if continuation contained recall — if so, loop
-              if (
-                contAccum.hasRecall() &&
-                !finalRecallRound &&
-                !continuationStopReason
-              ) {
+              if (contAccum.hasRecall()) {
                 currentAccum = contAccum;
                 currentResp = contAccum.getResponse();
                 currentBlockOffset = contBlockOffset;
@@ -12756,7 +12795,11 @@ export function streamResponsesRecallAware(
     );
     if (admission) {
       reportRecallDiagnostic(`recall admission denied reason=${admission}`);
-      throw new RecallContinuationFailure("depth_exhausted");
+      const overBudget = recallBudget.admitOverBudget();
+      if (!overBudget) throw new RecallContinuationFailure("depth_exhausted");
+      // Like a rejected call below, a refused one is never stored for replay.
+      if (overBudget === "refuse")
+        return { anchorText: "", resultText: RECALL_REFUSED_TEXT };
     }
     if (input.invalidIssue) {
       const resultText =
@@ -15301,8 +15344,6 @@ export function streamResponsesRecallAware(
                           "follow_up_usage_missing",
                         );
                       }
-                      if (recallBudget.exceedsTokenCeiling())
-                        throw new RecallContinuationFailure("follow_up_failed");
                       if (!recallBudget.canRecover())
                         throw new RecallContinuationFailure("follow_up_failed");
                       if (
@@ -22347,7 +22388,7 @@ async function handleConversationTurnPrepared(
   const recallProviderID = canonicalCodexRecallRoute
     ? "openai"
     : requestUpstreamRoute.headerUpstream
-      ? undefined
+      ? canonicalHeaderRouteProviderID(requestUpstreamRoute)
       : requestUpstreamRoute.providerID &&
           requestUpstreamRoute.providerRoute?.url ===
             requestUpstreamRoute.effectiveUpstreamBase
@@ -24413,23 +24454,24 @@ async function handleConversationTurnPrepared(
       const admission = recallBudget.admit(
         recallItemReservation(recallBlock.input),
       );
-      if (admission) {
-        logRecallBudgetStop(admission);
-        return failRecall("depth_exhausted");
-      }
+      if (admission) logRecallBudgetStop(admission);
+      const overBudget = admission ? recallBudget.admitOverBudget() : "run";
+      if (!overBudget) return failRecall("depth_exhausted");
       recallDepth++;
       recallPersistenceTransaction ??= bufferedRecallTransaction;
       const recallExecution = await promiseAgainstAbort(
-        () =>
-          executeRecall(
-            recallBlock,
-            sessionState.projectPath,
-            sessionState.sessionID,
-            getLLMClient(config),
-            alreadyInLtmIds.size > 0 ? alreadyInLtmIds : undefined,
-            foregroundAbort.signal,
-            bufferedRecallTransaction.deferTransfer,
-          ),
+        async () =>
+          overBudget === "refuse"
+            ? refuseRecall(recallBlock)
+            : executeRecall(
+                recallBlock,
+                sessionState.projectPath,
+                sessionState.sessionID,
+                getLLMClient(config),
+                alreadyInLtmIds.size > 0 ? alreadyInLtmIds : undefined,
+                foregroundAbort.signal,
+                bufferedRecallTransaction.deferTransfer,
+              ),
         foregroundAbort.signal,
       );
       if (!recallExecution.valid) return failRecall("recall_execution");
@@ -24764,8 +24806,6 @@ async function handleConversationTurnPrepared(
       ) {
         return failRecall("follow_up_failed");
       }
-      if (recallBudget.exceedsTokenCeiling())
-        return failRecall("follow_up_failed");
       if (!recallBudget.canRecover()) return failRecall("follow_up_failed");
       if (continuationResp.codexRateLimits?.length) {
         for (const quota of continuationResp.codexRateLimits) {
