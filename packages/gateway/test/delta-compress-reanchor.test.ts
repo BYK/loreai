@@ -569,6 +569,58 @@ describe("reanchorExistingDelta — recomputes a persisted delta against the cur
     assertNoOrphanedTools(out);
   });
 
+  test("append-only: blocks move after the newest tool result, without their closer", () => {
+    const sessionID = `reanchor-tail-${Date.now()}-${Math.random()}`;
+    const projectPath = `/tmp/lore-reanchor-tail-${Date.now()}`;
+    const projectID = ensureProject(projectPath);
+    for (const title of ["First entry", "Second entry"]) {
+      appendSessionPromptDelta({
+        sessionID,
+        projectID,
+        selector: JSON.stringify({
+          target: "messages",
+          insertAt: 50,
+          mut: { changed: [{ id: title, h: "1" }], removed: [] },
+        }),
+        content: JSON.stringify(
+          buildKnowledgeDeltaMessage(
+            [{ id: title, category: "gotcha", title, content: "Text." }],
+            [],
+            "7a3f9b2c",
+          ),
+        ),
+      });
+    }
+    const postCompact: GatewayMessage[] = [
+      user(text("hi")),
+      assistant(toolUse("X")),
+      user(toolResult("X")),
+    ];
+    expect(
+      reanchorExistingDelta(sessionID, projectPath, postCompact, true),
+    ).toBe(3);
+
+    const out = applySessionPromptDeltas(postCompact.slice(), sessionID);
+    expect(out.slice(0, 3)).toEqual(postCompact);
+    expect(out.slice(3).map((m) => m.role)).toEqual(["user", "user"]);
+    expect(JSON.stringify(out[3])).toContain("First entry");
+    expect(JSON.stringify(out[4])).toContain("Second entry");
+    // The record of what each block surfaced survives the move.
+    expect(
+      listSessionPromptDeltas(sessionID).map(
+        (row) => JSON.parse(row.selector).mut.changed[0].id,
+      ),
+    ).toEqual(["First entry", "Second entry"]);
+
+    // The next turn appends, and the blocks stay where they were.
+    const next = [
+      ...postCompact,
+      assistant(toolUse("Y")),
+      user(toolResult("Y")),
+    ];
+    expect(applySessionPromptDeltas(next, sessionID).slice(0, 5)).toEqual(out);
+  });
+
   test("returns null and persists nothing when there is no existing delta", () => {
     const sessionID = `reanchor-none-${Date.now()}-${Math.random()}`;
     const projectPath = `/tmp/lore-reanchor-none-${Date.now()}`;

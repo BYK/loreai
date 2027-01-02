@@ -531,6 +531,7 @@ import {
   addRecallStoreEntry,
   deserializeRecallStore,
   recallAnchorContext,
+  recallFollowUpText,
 } from "./recall";
 import { upstreamFetch } from "./fetch";
 import { promiseAgainstAbort, responseAgainstAbort } from "./abort-race";
@@ -2763,6 +2764,8 @@ export function buildAlreadyInLtmIds(
 type MessageInsertSelector = {
   target: "messages";
   insertAt: number;
+  /** Placed after the newest message, so it has no assistant closer. */
+  tail?: boolean;
 };
 
 function parseMessageInsertSelector(raw: string): MessageInsertSelector | null {
@@ -2773,7 +2776,11 @@ function parseMessageInsertSelector(raw: string): MessageInsertSelector | null {
     if (!Number.isInteger(insertAt) || insertAt == null || insertAt < 0) {
       return null;
     }
-    return { target: "messages", insertAt };
+    return {
+      target: "messages",
+      insertAt,
+      ...(parsed.tail === true ? { tail: true } : {}),
+    };
   } catch {
     return null;
   }
@@ -3011,15 +3018,16 @@ export function reanchorExistingDelta(
   sessionID: string,
   projectPath: string,
   messages: GatewayMessage[],
+  appendOnly = false,
 ): number | null {
   const blocks = projectOwnedPromptDeltas(
     sessionID,
     ensureProject(projectPath),
   );
   if (!blocks.length) return null;
-  const reInsertAt = safeDeltaInsertIndex(
+  const { insertAt: reInsertAt, tail } = planDeltaPlacement(
     messages,
-    Math.max(0, messages.length - 1),
+    appendOnly,
   );
   // Rewrite each block's insertAt while preserving content + mutation signature
   // + chronological (seq) order. Snapshot before mutating the table.
@@ -3031,9 +3039,20 @@ export function reanchorExistingDelta(
       selectorObj = { target: "messages" };
     }
     selectorObj.insertAt = reInsertAt;
+    let content = b.content;
+    if (tail) {
+      const open = withoutDeltaCloser(parseDeltaMessages(b.content));
+      if (open.length) {
+        content = JSON.stringify(open);
+        selectorObj.tail = true;
+        // Keep the delivery proof valid only where it was valid before.
+        if (selectorObj.payloadHash === deltaPayloadDigest(b.content))
+          selectorObj.payloadHash = deltaPayloadDigest(content);
+      }
+    }
     return {
       projectID: b.projectID,
-      content: b.content,
+      content,
       selector: JSON.stringify(selectorObj),
     };
   });
@@ -3083,14 +3102,49 @@ export function reanchorDeltaOnCompression(
   projectPath: string,
   messages: GatewayMessage[],
   deltaCompressed: boolean,
+  appendOnly = false,
 ): number | null {
   if (!deltaCompressed) return null;
-  return reanchorExistingDelta(sessionID, projectPath, messages);
+  return reanchorExistingDelta(sessionID, projectPath, messages, appendOnly);
+}
+
+/** The block's messages without the assistant turn that closes the exchange. */
+function withoutDeltaCloser(messages: GatewayMessage[]): GatewayMessage[] {
+  return messages.filter((message) => !isKnowledgeDeltaCloser(message));
+}
+
+/**
+ * Choose where a new delta block goes.
+ *
+ * `appendOnly` is for Claude, which binds each thinking block to everything
+ * before it: a block placed before an earlier assistant message makes that
+ * message's thinking invalid, and the API then drops it or rejects the request.
+ * The user→assistant pair fits just before a final plain user message, which is
+ * already after every assistant message. During a tool loop it does not: the
+ * pair would have to go before the newest tool call. There, place the user half
+ * alone after the tool results. Without the closing assistant turn the request
+ * still ends on a user message.
+ *
+ * @internal Exported for tests.
+ */
+export function planDeltaPlacement(
+  messages: GatewayMessage[],
+  appendOnly: boolean,
+): { insertAt: number; tail: boolean } {
+  const beforeLast = Math.max(0, messages.length - 1);
+  const insertAt = safeDeltaInsertIndex(messages, beforeLast);
+  return appendOnly &&
+    insertAt < beforeLast &&
+    messages[beforeLast]?.role === "user"
+    ? { insertAt: messages.length, tail: true }
+    : { insertAt, tail: false };
 }
 
 export function safeDeltaInsertIndex(
   messages: GatewayMessage[],
   desired: number,
+  /** The block has no assistant closer, so it may be the last message. */
+  allowTail = false,
 ): number {
   // The injected delta is a user→assistant PAIR. It must NEVER be placed at the
   // true tail (idx == messages.length): the pair's trailing assistant would
@@ -3101,7 +3155,8 @@ export function safeDeltaInsertIndex(
   // real message (a user turn / tool_result) always follows the pair and closes
   // the request. (Only reachable when messages.length >= 1; an empty array has
   // no delta to place.)
-  let idx = Math.max(0, Math.min(desired, Math.max(0, messages.length - 1)));
+  const last = allowTail ? messages.length : Math.max(0, messages.length - 1);
+  let idx = Math.max(0, Math.min(desired, last));
   // Walk backward while the immediately-preceding message is an assistant
   // carrying a tool_use. This covers both a completed pair (the tool_result is
   // at idx) AND a pending tool call (no tool_result follows yet) — in either
@@ -3397,7 +3452,7 @@ export function applySessionPromptDeltas(
     // bust (Seer, PR #976 follow-up; reanchorExistingDelta deliberately puts
     // all blocks at the SAME insertAt, so the collision is reachable).
     const clamped = Math.min(selector.insertAt, messages.length);
-    const safe = safeDeltaInsertIndex(messages, clamped);
+    const safe = safeDeltaInsertIndex(messages, clamped, selector.tail);
     parsed.push({
       seq: delta.seq,
       rawSelector: delta.selector,
@@ -4062,6 +4117,11 @@ export function appendKnowledgePromptDelta(input: {
   sessionID: string;
   projectPath: string;
   insertAt: number;
+  /** `insertAt` is after the newest message (see planDeltaPlacement). */
+  tail?: boolean;
+  /** Never move or rewrite the latest block to coalesce into it: it has been
+   *  sent already, and Claude's later thinking is bound to it. */
+  appendOnly?: boolean;
   /** Current wall-clock (ms). Used by the debounce window — when the latest
    *  block's `debounceAt` still covers `now`, the new mutations coalesce into
    *  it instead of appending a second block. Defaults to `Date.now()` so a
@@ -4209,6 +4269,13 @@ export function appendKnowledgePromptDelta(input: {
     priorityKeys,
   );
   if (!current.messages.length) return false;
+  const serialize = (messages: GatewayMessage[]): string =>
+    JSON.stringify(input.tail ? withoutDeltaCloser(messages) : messages);
+  const placement = {
+    target: "messages",
+    insertAt: input.insertAt,
+    ...(input.tail ? { tail: true } : {}),
+  };
 
   const latest = blocks[blocks.length - 1];
   const debouncedMut = latest
@@ -4239,15 +4306,14 @@ export function appendKnowledgePromptDelta(input: {
     if (!rendered.messages.length) return false;
     // Legacy blocks lack source IDs and signatures. Their text cannot be
     // revalidated after revocation or deletion, so omit it at compaction.
-    const content = JSON.stringify(rendered.messages);
+    const content = serialize(rendered.messages);
     withSavepoint("compact_knowledge_delta", () => {
       deleteSessionPromptDelta(input.sessionID);
       appendSessionPromptDelta({
         sessionID: input.sessionID,
         projectID,
         selector: JSON.stringify({
-          target: "messages",
-          insertAt: input.insertAt,
+          ...placement,
           mut: rendered.mut,
           full: rendered.full,
           payloadHash: deltaPayloadDigest(content),
@@ -4260,6 +4326,7 @@ export function appendKnowledgePromptDelta(input: {
     return true;
   }
   if (
+    !input.appendOnly &&
     latest &&
     debouncedMut &&
     debouncedMut.changed.length <= MAX_CUMULATIVE_DELTA_ENTRIES &&
@@ -4285,13 +4352,12 @@ export function appendKnowledgePromptDelta(input: {
       priorityKeys,
     );
     if (!rendered.messages.length) return false;
-    const content = JSON.stringify(rendered.messages);
+    const content = serialize(rendered.messages);
     updateSessionPromptDeltaSelector(
       input.sessionID,
       latest.seq,
       JSON.stringify({
-        target: "messages",
-        insertAt: input.insertAt,
+        ...placement,
         mut: rendered.mut,
         full: rendered.full,
         payloadHash: deltaPayloadDigest(content),
@@ -4306,13 +4372,12 @@ export function appendKnowledgePromptDelta(input: {
     return true;
   }
 
-  const content = JSON.stringify(current.messages);
+  const content = serialize(current.messages);
   appendSessionPromptDelta({
     sessionID: input.sessionID,
     projectID,
     selector: JSON.stringify({
-      target: "messages",
-      insertAt: input.insertAt,
+      ...placement,
       mut: current.mut,
       full: current.full,
       payloadHash: deltaPayloadDigest(content),
@@ -9651,7 +9716,13 @@ export function buildStreamingResponse(
                   anchorContextId,
                   input,
                   position,
-                  result,
+                  result: storedRecallResult(
+                    result,
+                    followUpResult,
+                    finalRecallRound,
+                    companionToolUses.length > 0,
+                    recallContext.upstreamRoute?.effectiveProtocol,
+                  ),
                   ...(companionToolUses.length > 0
                     ? { companionToolUses }
                     : {}),
@@ -9839,7 +9910,8 @@ export function buildStreamingResponse(
                   currentModifiedReq,
                   currentResp,
                   followUpResult,
-                  recallBlock,
+                  // Replay restores the normalized input, so send that here.
+                  { ...recallBlock, input },
                   streamSignal,
                   finalRecallRound,
                 );
@@ -21400,6 +21472,23 @@ function recallBudgetGuidance(
   );
 }
 
+/**
+ * The recall result to replay on later turns. Claude binds the follow-up's
+ * thinking to the exact text it was sent, budget guidance included. Beside a
+ * client tool call there is no follow-up, so the plain result is kept.
+ */
+function storedRecallResult(
+  result: string,
+  followUpResult: string,
+  finalRecallRound: boolean,
+  hasCompanions: boolean,
+  protocol: GatewayProtocol | undefined,
+): string {
+  return !hasCompanions && protocol && isAnthropicMessagesFamily(protocol)
+    ? recallFollowUpText(followUpResult, finalRecallRound)
+    : result;
+}
+
 function assertCurrentPipelineGeneration(
   signal: AbortSignal | undefined,
   requestGeneration: number,
@@ -22276,8 +22365,10 @@ async function handleConversationTurnPrepared(
   const recallStoreChanged = cleanupRecallStore(req, sessionState.recallStore, {
     gatewayRecallEnabled: gatewayRecallForRequest,
   });
+  const exactRecallIds = new Set<string>();
   const expanded = expandRecallMarkers(req, sessionState.recallStore, {
     gatewayRecallEnabled: gatewayRecallForRequest,
+    exactRecallIds,
   });
   if (expanded) {
     reportRecallDiagnostic("expanded recall markers");
@@ -23711,6 +23802,7 @@ async function handleConversationTurnPrepared(
       result.layer < 4,
     req.protocol === "openai-responses" &&
       requestUpstreamRoute.effectiveProtocol === "openai-responses",
+    exactRecallIds,
   );
   removeOrphanedToolResults(transformedMessages);
 
@@ -23900,6 +23992,11 @@ async function handleConversationTurnPrepared(
     result.layer,
     idleRecompacted,
   );
+  // Claude thinking is bound to everything before it. Once the conversation
+  // holds any, a block that was already sent may not move or change.
+  const appendOnlyDelta =
+    isAnthropicMessagesFamily(requestUpstreamRoute.effectiveProtocol) &&
+    requestHasThinking(req.messages);
   // On a compressing turn the gradient reshuffled the array; re-anchor the
   // durable delta blocks (preserving content + `mut`) to a fresh tool-pair-safe
   // index. 🔴 Re-anchor — NOT delete — even when a fresh knowledge delta is
@@ -23911,6 +24008,7 @@ async function handleConversationTurnPrepared(
     projectPath,
     modifiedReq.messages,
     deltaCompressed,
+    appendOnlyDelta,
   );
   if (reInsertAt !== null) {
     log.info(
@@ -23925,14 +24023,12 @@ async function handleConversationTurnPrepared(
     // is computed tool-pair-safe and persisted; replay reuses it verbatim to
     // keep the delta byte-position-stable for the prompt cache until the next
     // compression resets it.
-    const insertAt = safeDeltaInsertIndex(
-      modifiedReq.messages,
-      Math.max(0, modifiedReq.messages.length - 1),
-    );
+    const placement = planDeltaPlacement(modifiedReq.messages, appendOnlyDelta);
     appendKnowledgePromptDelta({
       sessionID,
       projectPath,
-      insertAt,
+      ...placement,
+      appendOnly: appendOnlyDelta,
       now: Date.now(),
       ...pendingKnowledgeDelta,
     });
@@ -24399,6 +24495,20 @@ async function handleConversationTurnPrepared(
     );
 
     if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
+    // A buffered reply holds only the last response of the chain, so the client
+    // never sees the recall that came before it. Claude's thinking in that
+    // response is bound to the recall and would be rejected on the next turn.
+    // Models with a fixed thinking budget don't bind thinking, and need it back
+    // before a tool call.
+    const dropHiddenRecallThinking = (resp: GatewayResponse): void => {
+      const { type } = (req.metadata?.thinking ?? {}) as { type?: unknown };
+      if (
+        type === "enabled" ||
+        !isAnthropicMessagesFamily(requestUpstreamRoute.effectiveProtocol)
+      )
+        return;
+      resp.content = resp.content.filter((block) => !isReasoningBlock(block));
+    };
     while (gatewayRecallEnabled && hasRecallToolUse(currentResp)) {
       if (currentResp.stopReason === "error") return failUpstreamErrorFinish();
       if (
@@ -24468,7 +24578,13 @@ async function handleConversationTurnPrepared(
           anchorContextId,
           input,
           position,
-          result,
+          result: storedRecallResult(
+            result,
+            followUpResult,
+            finalRecallRound,
+            companionToolUses.length > 0,
+            requestUpstreamRoute.effectiveProtocol,
+          ),
           ...(companionToolUses.length > 0 ? { companionToolUses } : {}),
         };
         bufferedRecallTransaction.stage(storeKey, storedRecall);
@@ -24497,6 +24613,7 @@ async function handleConversationTurnPrepared(
         reportRecallDiagnostic(
           `recall (non-stream, mixed, depth=${recallDepth}): stored result for session ${sessionState.sessionID.slice(0, 16)}`,
         );
+        if (recallDepth > 1) dropHiddenRecallThinking(markerResp);
         markerResp.usage = cumulativeUsage;
         finishBufferedResponse(markerResp);
         return nonStreamHttpResponse(
@@ -24536,6 +24653,8 @@ async function handleConversationTurnPrepared(
           recallBudget.recordContinuationUsage(undefined, undefined, false);
         }
       };
+      // Replay restores the normalized input, so the follow-up sends that too.
+      const followUpRecallBlock = { ...recallBlock, input };
       const followUpRequiresStream = currentModifiedReq.codex === true;
       const recoveryRequestBase = currentModifiedReq;
       const acceptedRecallResponse = currentResp;
@@ -24653,6 +24772,7 @@ async function handleConversationTurnPrepared(
         if (cumulativeCodexRateLimits.length > 0) {
           recovered.codexRateLimits = cumulativeCodexRateLimits;
         }
+        dropHiddenRecallThinking(recovered);
         recovered.usage = cumulativeUsage;
         currentResp = recovered;
         finishBufferedResponse(recovered);
@@ -24692,7 +24812,7 @@ async function handleConversationTurnPrepared(
               currentModifiedReq,
               currentResp,
               followUpResult,
-              recallBlock,
+              followUpRecallBlock,
               foregroundAbort.signal,
               finalRecallRound,
             )
@@ -24701,7 +24821,7 @@ async function handleConversationTurnPrepared(
               currentModifiedReq,
               currentResp,
               followUpResult,
-              recallBlock,
+              followUpRecallBlock,
               foregroundAbort.signal,
               finalRecallRound,
             );
@@ -24820,6 +24940,7 @@ async function handleConversationTurnPrepared(
     if (cumulativeCodexRateLimits.length > 0) {
       currentResp.codexRateLimits = cumulativeCodexRateLimits;
     }
+    if (recallDepth > 0) dropHiddenRecallThinking(currentResp);
     // An upstream "error" finish is a failed turn, not an answer: never store
     // it, and return 502 so the client surfaces or retries it instead of
     // reading an empty "stop" as a finished turn.
@@ -25534,14 +25655,24 @@ export function canReplayRequestProvenance(
   ingressProtocol: GatewayProtocol,
   effectiveProtocol: GatewayProtocol,
 ): boolean {
-  const family = (protocol: GatewayProtocol): string =>
-    protocol === "vertex" ? "anthropic" : protocol;
-  return family(ingressProtocol) === family(effectiveProtocol);
+  return (
+    ingressProtocol === effectiveProtocol ||
+    (isAnthropicMessagesFamily(ingressProtocol) &&
+      isAnthropicMessagesFamily(effectiveProtocol))
+  );
+}
+
+/** Vertex and Bedrock carry Claude on the Anthropic Messages body. */
+function isAnthropicMessagesFamily(protocol: GatewayProtocol): boolean {
+  return protocol === "anthropic" || protocol === "vertex";
 }
 
 // ---------------------------------------------------------------------------
 // Lore message → Gateway message conversion
 // ---------------------------------------------------------------------------
+
+/** The placeholder that `resolveToolResults` adds (temporal-adapter.ts). */
+const TOOL_RESULTS_PLACEHOLDER = /^\[tool results provided\] \(t:[^)\s]+\)$/;
 
 /**
  * Convert transformed Lore messages back to gateway message format.
@@ -25610,6 +25741,7 @@ export function loreMessagesToGateway(
   allowNativeChatTextProvenance = false,
   allowNativeToolOutputProvenance = false,
   nativeToolOutputRoute = false,
+  exactRecallIds: ReadonlySet<string> = new Set(),
 ): GatewayMessage[] {
   const out: GatewayMessage[] = [];
 
@@ -25727,6 +25859,26 @@ export function loreMessagesToGateway(
           }
           break;
       }
+    }
+
+    // resolveToolResults leaves a recall-able placeholder on a user message
+    // that held nothing but tool results. Lore's own recall result never had
+    // one on the follow-up request, so adding it here would change the message
+    // that the next thinking block was produced from.
+    const lastBlock = content[content.length - 1];
+    if (
+      msg.info.role === "user" &&
+      content.length > 1 &&
+      lastBlock?.type === "text" &&
+      TOOL_RESULTS_PLACEHOLDER.test(lastBlock.text) &&
+      content
+        .slice(0, -1)
+        .every(
+          (block) =>
+            block.type === "tool_result" && exactRecallIds.has(block.toolUseId),
+        )
+    ) {
+      content.pop();
     }
 
     const message: GatewayMessage = { role: msg.info.role, content };
