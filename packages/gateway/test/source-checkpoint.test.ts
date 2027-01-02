@@ -567,6 +567,42 @@ it.each([false, true])(
   },
 );
 
+it.each(["rewind with a new prompt", "middle trim"])(
+  "ships the summary with gateway IDs only when a %s lost history",
+  async (kind) => {
+    const say = (role: "user" | "assistant", text: string): GatewayMessage => ({
+      role,
+      content: [{ type: "text", text }],
+    });
+    const source = Array.from({ length: 9 }, (_, i) =>
+      say(i % 2 === 0 ? "user" : "assistant", `turn ${i}`),
+    );
+    calibrate(0);
+    setMaxLayer0Tokens(500_000);
+    accept((await prepare(source)).prepared);
+    db()
+      .query(`INSERT INTO distillations
+    (id, project_id, session_id, narrative, facts, observations, source_ids,
+     generation, token_count, archived, created_at)
+    VALUES ('rewind-distillation', ?, ?, '', '[]', 'Earlier work', '[]', 0, 30, 0, 1)`)
+      .run(projectId(projectPath)!, sessionID);
+
+    setForceMinLayer(1, sessionID);
+    const replay =
+      kind === "middle trim"
+        ? [...source.slice(0, 2), ...source.slice(6)]
+        : [...source.slice(0, 4), say("user", "try something else")];
+    const result = accept((await prepare(replay)).prepared);
+    expect(result.layer).toBe(1);
+    if (kind === "middle trim") {
+      expect(result.distilledTokens).toBeGreaterThan(0);
+    } else {
+      expect(result.distilledTokens).toBe(0);
+      expect(result.messages).toHaveLength(replay.length);
+    }
+  },
+);
+
 it.each(["rewind", "protocol", "corrupt", "adapter"])(
   "fully reconciles a %s boundary",
   async (mode) => {
