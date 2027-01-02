@@ -2014,10 +2014,14 @@ describe("buildRecallFollowUpRequest", () => {
     expect(followUp.messages[1].role).toBe("assistant");
     expect(followUp.messages[2].role).toBe("user");
 
-    // Assistant message contains the tool_use block (not marker text)
-    expect(followUp.messages[1].content).toHaveLength(1);
-    expect(followUp.messages[1].content[0].type).toBe("tool_use");
-    const toolUse = followUp.messages[1].content[0] as GatewayToolUseBlock;
+    // Assistant message keeps its text and the tool_use block (not marker text)
+    expect(followUp.messages[1].content).toHaveLength(2);
+    expect(followUp.messages[1].content[0]).toEqual({
+      type: "text",
+      text: "Let me search.",
+    });
+    const toolUse = followUp.messages[1].content[1] as GatewayToolUseBlock;
+    expect(toolUse.type).toBe("tool_use");
     expect(toolUse.name).toBe(RECALL_TOOL_NAME);
     expect(toolUse.id).toBe(recallBlock.id);
     expect(toolUse.input).toEqual(recallBlock.input);
@@ -2148,7 +2152,7 @@ describe("buildRecallFollowUpRequest", () => {
 
     // Assistant message should contain thinking block + tool_use
     const assistant = followUp.messages[1];
-    expect(assistant.content).toHaveLength(2);
+    expect(assistant.content).toHaveLength(3);
     expect(assistant.content[0].type).toBe("thinking");
     expect((assistant.content[0] as { thinking: string }).thinking).toBe(
       "Let me search for config info...",
@@ -2156,8 +2160,8 @@ describe("buildRecallFollowUpRequest", () => {
     expect((assistant.content[0] as { signature: string }).signature).toBe(
       "sig_abc123",
     );
-    expect(assistant.content[1].type).toBe("tool_use");
-    expect((assistant.content[1] as GatewayToolUseBlock).name).toBe(
+    expect(assistant.content[2].type).toBe("tool_use");
+    expect((assistant.content[2] as GatewayToolUseBlock).name).toBe(
       RECALL_TOOL_NAME,
     );
   });
@@ -2229,7 +2233,7 @@ describe("buildRecallFollowUpRequest", () => {
     );
   });
 
-  test("excludes text blocks but keeps thinking blocks", () => {
+  test("keeps text and thinking blocks in their original order", () => {
     const req = makeRequest([
       { role: "user", content: [{ type: "text", text: "hello" }] },
     ]);
@@ -2254,11 +2258,15 @@ describe("buildRecallFollowUpRequest", () => {
     );
 
     const assistant = followUp.messages[1];
-    // Only thinking + tool_use — original text blocks excluded
-    expect(assistant.content).toHaveLength(2);
-    expect(assistant.content[0].type).toBe("thinking");
-    expect(assistant.content[1].type).toBe("tool_use");
-    expect((assistant.content[1] as GatewayToolUseBlock).name).toBe(
+    // Claude binds the next thinking block to this message, and later turns
+    // replay it with its text, so the follow-up must not drop the text.
+    expect(assistant.content.map((block) => block.type)).toEqual([
+      "thinking",
+      "text",
+      "text",
+      "tool_use",
+    ]);
+    expect((assistant.content[3] as GatewayToolUseBlock).name).toBe(
       RECALL_TOOL_NAME,
     );
   });
@@ -2316,10 +2324,10 @@ describe("buildRecallFollowUpRequest", () => {
     );
 
     const assistant = followUp.messages[1];
-    // No thinking blocks — just the tool_use
-    expect(assistant.content).toHaveLength(1);
-    expect(assistant.content[0].type).toBe("tool_use");
-    expect((assistant.content[0] as GatewayToolUseBlock).name).toBe(
+    // No thinking blocks — just the text and the tool_use
+    expect(assistant.content).toHaveLength(2);
+    expect(assistant.content[1].type).toBe("tool_use");
+    expect((assistant.content[1] as GatewayToolUseBlock).name).toBe(
       RECALL_TOOL_NAME,
     );
   });

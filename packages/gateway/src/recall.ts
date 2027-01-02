@@ -47,6 +47,7 @@ import type {
 import { promiseAgainstAbort } from "./abort-race";
 import { cancelAndReleaseReader } from "./stream/anthropic";
 import { looksLikeSSE } from "./translate/types";
+import { normalizeAnthropicBlock } from "./translate/anthropic";
 import { MAX_RECALL_EXECUTIONS } from "./recall-budget";
 import { reportRecallDiagnostic } from "./recall-diagnostics";
 
@@ -247,15 +248,95 @@ export function parseRecallAnchorFromText(text: string): string | null {
   return null;
 }
 
+/** Drop cache breakpoints, which clients move on every turn, at any depth. */
+function withoutCacheControl(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutCacheControl);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => key !== "cache_control")
+      .map(([key, item]) => [
+        key,
+        // Tool inputs and schemas are user data, not wire envelopes.
+        key === "input" ? item : withoutCacheControl(item),
+      ]),
+  );
+}
+
+/**
+ * Give one Anthropic block the same shape whether Lore captured it from a
+ * response or parsed it back out of the client's next request.
+ *
+ * Two request-only envelopes otherwise make an unchanged transcript look
+ * edited. A `thinking` block is captured as a typed block but replayed inside
+ * an opaque one. A text block is opaque only while it carries a cache
+ * breakpoint, which the client moves to a later message on the next turn.
+ */
+function canonicalAnchorBlock(block: GatewayContentBlock): GatewayContentBlock {
+  if (block.type === "thinking") {
+    return canonicalThinking(block.thinking, block.signature);
+  }
+  if (block.type !== "opaque" || block.requestOnly !== true) return block;
+  const raw = withoutCacheControl(block.raw) as Record<string, unknown>;
+  if (raw.type === "thinking") {
+    return canonicalThinking(raw.thinking, raw.signature);
+  }
+  return raw.type === "text" || raw.type === "tool_result"
+    ? normalizeAnthropicBlock(raw)
+    : { ...block, raw };
+}
+
+function canonicalThinking(
+  thinking: unknown,
+  signature: unknown,
+): GatewayContentBlock {
+  return {
+    type: "thinking",
+    thinking: typeof thinking === "string" ? thinking : "",
+    ...(typeof signature === "string" && signature ? { signature } : {}),
+  };
+}
+
 /** Fingerprint the complete transcript prefix that precedes a replay anchor. */
 export function recallAnchorContext(
   messages: GatewayMessage[],
   beforeIndex = messages.length,
   assistantPrefix: GatewayContentBlock[] = [],
 ): string {
+  return hashAnchorContext(messages, beforeIndex, assistantPrefix, true);
+}
+
+/**
+ * How a stored anchor matches this transcript prefix, if it does.
+ *
+ * `released` anchors come from 0.41.1 or earlier, which hashed the raw blocks.
+ * They stay valid, but their follow-up request differed from what replay
+ * restores. Live sessions must keep replaying them exactly as they did, or the
+ * upgrade itself would invalidate the thinking that came after.
+ */
+function matchRecallAnchor(
+  stored: string | undefined,
+  messages: GatewayMessage[],
+  beforeIndex: number,
+  assistantPrefix: GatewayContentBlock[],
+): "current" | "released" | undefined {
+  if (!stored) return undefined;
+  const hash = (canonical: boolean): string =>
+    hashAnchorContext(messages, beforeIndex, assistantPrefix, canonical);
+  if (stored === hash(true)) return "current";
+  return stored === hash(false) ? "released" : undefined;
+}
+
+function hashAnchorContext(
+  messages: GatewayMessage[],
+  beforeIndex: number,
+  assistantPrefix: GatewayContentBlock[],
+  canonical: boolean,
+): string {
   const normalized: GatewayMessage[] = [];
   const append = (message: GatewayMessage): void => {
-    const content = message.provenanceContent ?? message.content;
+    const source = message.provenanceContent ?? message.content;
+    const content = canonical ? source.map(canonicalAnchorBlock) : source;
     if (content.length === 0) return;
     const previous = normalized[normalized.length - 1];
     if (previous?.role === message.role) {
@@ -274,10 +355,21 @@ export function recallAnchorContext(
     hash.update(`${Buffer.byteLength(payload)}:`);
     hash.update(payload);
   };
+  // Tells the two formats apart even when no block needed normalizing.
+  if (canonical) frame("canonical");
   normalized.forEach((message, index) =>
     frame([index, message.role, message.content]),
   );
   return hash.digest("hex");
+}
+
+/** A replayed Anthropic thinking block, kept outside the visible content. */
+function isAnthropicThinkingEnvelope(block: GatewayContentBlock): boolean {
+  return (
+    block.type === "opaque" &&
+    block.requestOnly === true &&
+    (block.raw.type === "thinking" || block.raw.type === "redacted_thinking")
+  );
 }
 
 function recallMessagePrefix(
@@ -599,6 +691,7 @@ function replaceVisibleContentBlockInSharedItem(
   visibleIndex: number,
   block: GatewayContentBlock,
   inlineContinuation = "",
+  keepFollowingThinking = false,
 ): SharedResponsesSplitResult | undefined {
   const shared = sharedResponsesEnvelope(message, visibleIndex);
   const targetBlock = message.content[visibleIndex];
@@ -608,13 +701,23 @@ function replaceVisibleContentBlockInSharedItem(
     !message.provenancePositions ||
     targetBlock?.responsesContentIndex === undefined
   ) {
-    replaceVisibleContentBlock(message, visibleIndex, block);
+    replaceVisibleContentBlock(
+      message,
+      visibleIndex,
+      block,
+      keepFollowingThinking,
+    );
     return undefined;
   }
   detachAliasedProvenance(message);
   const original = message.provenanceContent[shared.provenanceIndex];
   if (original?.type !== "opaque") {
-    replaceVisibleContentBlock(message, visibleIndex, block);
+    replaceVisibleContentBlock(
+      message,
+      visibleIndex,
+      block,
+      keepFollowingThinking,
+    );
     return undefined;
   }
   const rawIndex = targetBlock.responsesContentIndex;
@@ -684,6 +787,9 @@ function replaceVisibleContentBlock(
   message: GatewayMessage,
   visibleIndex: number,
   block: GatewayContentBlock,
+  /** Keep thinking between this block and the next visible one. Without the
+   *  recall pair that thinking is invalid, so marker removal drops it. */
+  keepFollowingThinking = false,
 ): void {
   const shared = sharedResponsesEnvelope(message, visibleIndex);
   const targetBlock = message.content[visibleIndex];
@@ -720,12 +826,20 @@ function replaceVisibleContentBlock(
   const nextIndex =
     message.provenancePositions[visibleIndex + 1] ??
     message.provenanceContent.length;
+  const replacement = [
+    block,
+    ...(keepFollowingThinking
+      ? message.provenanceContent
+          .slice(provenanceIndex + 1, nextIndex)
+          .filter(isAnthropicThinkingEnvelope)
+      : []),
+  ];
   message.provenanceContent.splice(
     provenanceIndex,
     nextIndex - provenanceIndex,
-    block,
+    ...replacement,
   );
-  const delta = 1 - (nextIndex - provenanceIndex);
+  const delta = replacement.length - (nextIndex - provenanceIndex);
   for (let i = visibleIndex + 1; i < message.provenancePositions.length; i++) {
     message.provenancePositions[i] += delta;
   }
@@ -1480,7 +1594,11 @@ function suppressGatewayRecallMarkers(
 export function expandRecallMarkers(
   req: GatewayRequest,
   store: RecallStore,
-  options: { gatewayRecallEnabled?: boolean } = {},
+  options: {
+    gatewayRecallEnabled?: boolean;
+    /** Receives the call IDs whose replay must equal the follow-up request. */
+    exactRecallIds?: Set<string>;
+  } = {},
 ): boolean {
   if (options.gatewayRecallEnabled === false) {
     return suppressGatewayRecallMarkers(req, store);
@@ -1488,7 +1606,7 @@ export function expandRecallMarkers(
   let expanded = false;
   const anchorValidity = new Map<
     string,
-    Array<{ valid: boolean; before: string[] }>
+    Array<{ valid: boolean; exact: boolean; before: string[] }>
   >();
   const incomingMessages = structuredClone(req.messages);
   for (let i = 0; i < incomingMessages.length; i++) {
@@ -1499,24 +1617,21 @@ export function expandRecallMarkers(
       if (block.type !== "text") continue;
       const candidate = storedRecallForText(block.text, store);
       if (!candidate) continue;
-      const valid = candidate.key.startsWith("anchor:")
-        ? candidate.stored.anchorContextId ===
-          recallAnchorContext(
-            incomingMessages,
-            i,
-            recallMessagePrefixForStored(message, j, candidate.stored),
-          )
-        : candidate.stored.anchorContextId === undefined ||
-          candidate.stored.anchorContextId ===
-            recallAnchorContext(
-              incomingMessages,
-              i,
-              recallMessagePrefixForStored(message, j, candidate.stored),
-            );
+      const anchorMatch = matchRecallAnchor(
+        candidate.stored.anchorContextId,
+        incomingMessages,
+        i,
+        recallMessagePrefixForStored(message, j, candidate.stored),
+      );
+      const valid =
+        anchorMatch !== undefined ||
+        (!candidate.key.startsWith("anchor:") &&
+          candidate.stored.anchorContextId === undefined);
       const occurrences = anchorValidity.get(candidate.key) ?? [];
       const previous = incomingMessages[i - 1];
       occurrences.push({
         valid,
+        exact: anchorMatch === "current",
         before:
           valid &&
           candidate.key.startsWith("anchor:") &&
@@ -1770,6 +1885,12 @@ export function expandRecallMarkers(
     // prefix keeps the original id/status, the restored call sits in its own
     // slot, and the suffix fragment carries `match.continuation` + trailing raw
     // parts without reusing the original id or `responsesSourceIndex`.
+    //
+    // Persisted records no longer hold the query, so after a restart the
+    // follow-up's thinking can't be matched and is left out.
+    const exactReplay =
+      validatedAnchor.exact && stored.input.query !== PERSISTED_RECALL_QUERY;
+    if (validatedAnchor.exact) options.exactRecallIds?.add(stored.toolUseId);
     const replacedBlock: GatewayContentBlock = {
       type: "tool_use",
       id: stored.toolUseId,
@@ -1781,6 +1902,7 @@ export function expandRecallMarkers(
       markerIdx,
       replacedBlock,
       match.continuation,
+      exactReplay,
     );
     const suffixProvenance = sharedSplit?.suffixProvenance
       ? [sharedSplit.suffixProvenance]
@@ -1821,25 +1943,52 @@ export function expandRecallMarkers(
     // (text blocks) into the same assistant message. Tool_use blocks after
     // the marker are from the same turn (mixed tools) and stay together.
     const afterMarker = msg.content.slice(markerIdx + 1);
-    const hasContinuationAfter = afterMarker.some((b) => b.type !== "tool_use");
     const markerProvenanceIndex = msg.provenancePositions?.[markerIdx];
+    // Anthropic responses place the marker after every block they produced, so
+    // a thinking block behind it can only come from the follow-up. It belongs
+    // to the continuation, even when nothing but a tool call follows it.
+    const thinkingAfterMarker =
+      exactReplay &&
+      markerProvenanceIndex !== undefined &&
+      (msg.provenanceContent ?? [])
+        .slice(markerProvenanceIndex + 1)
+        .some(isAnthropicThinkingEnvelope);
+    const hasContinuationAfter =
+      thinkingAfterMarker || afterMarker.some((b) => b.type !== "tool_use");
     const continuationProvenance =
-      suffixProvenance.length > 0 && markerProvenanceIndex !== undefined
+      thinkingAfterMarker && suffixProvenance.length === 0
         ? {
-            provenanceContent: [
-              ...suffixProvenance,
-              ...(msg.provenanceContent?.slice(markerProvenanceIndex + 1) ??
-                []),
-            ],
+            provenanceContent: msg.provenanceContent?.slice(
+              markerProvenanceIndex + 1,
+            ),
             provenancePositions: msg.provenancePositions
               ?.slice(markerIdx + 1)
-              .map((position) => position - markerProvenanceIndex),
+              .map((position) => position - markerProvenanceIndex - 1),
           }
-        : undefined;
+        : suffixProvenance.length > 0 && markerProvenanceIndex !== undefined
+          ? {
+              provenanceContent: [
+                ...suffixProvenance,
+                ...(msg.provenanceContent?.slice(markerProvenanceIndex + 1) ??
+                  []),
+              ],
+              provenancePositions: msg.provenancePositions
+                ?.slice(markerIdx + 1)
+                .map((position) => position - markerProvenanceIndex),
+            }
+          : undefined;
 
     // Truncate assistant message at the tool_use (remove continuation)
     if (hasContinuationAfter) {
       truncateVisibleContent(msg, markerIdx + 1);
+      if (thinkingAfterMarker && msg.provenanceContent) {
+        // Invisible blocks between the marker and the next visible block are
+        // not covered by the visible length.
+        msg.provenanceContent.length = Math.min(
+          msg.provenanceContent.length,
+          markerProvenanceIndex + 1,
+        );
+      }
     }
     // Build synthetic tool_result user message
     const toolResultMsg: GatewayMessage = {
@@ -1981,16 +2130,16 @@ export function cleanupRecallStore(
       if (
         match &&
         (!match.stored.anchorContextId ||
-          match.stored.anchorContextId ===
-            recallAnchorContext(
-              req.messages,
-              req.messages.indexOf(msg),
-              recallMessagePrefixForStored(
-                msg,
-                msg.content.indexOf(block),
-                match.stored,
-              ),
-            ))
+          matchRecallAnchor(
+            match.stored.anchorContextId,
+            req.messages,
+            req.messages.indexOf(msg),
+            recallMessagePrefixForStored(
+              msg,
+              msg.content.indexOf(block),
+              match.stored,
+            ),
+          ))
       ) {
         activeKeys.add(match.key);
       }
@@ -2679,6 +2828,21 @@ export function projectRecallRecoveryResponse(
 }
 
 /**
+ * The exact tool result a follow-up request carries. Replay on later turns has
+ * to repeat this text, not the bare result: Claude binds the follow-up's
+ * thinking to it.
+ */
+export function recallFollowUpText(
+  recallResult: string,
+  finalRecallRound: boolean,
+): string {
+  const result = recallResult || "[No results found.]";
+  return finalRecallRound
+    ? `${result}\n\nThe recall budget for this turn has been used. Continue the user's task using the results already available. Give your best supported answer, state any remaining uncertainty, or use an available non-recall tool. Do not request recall again.`
+    : result;
+}
+
+/**
  * Build a follow-up request after recall execution.
  *
  * The follow-up includes:
@@ -2725,9 +2889,14 @@ export function buildRecallFollowUpRequest(
   // Using a deny-list (exclude text/tool_use/tool_result) rather than an
   // allow-list so future block types (e.g. redacted_thinking) are preserved
   // by default.
+  //
+  // Text stays too. Claude binds the next thinking block to this exact
+  // message, and expandRecallMarkers() replays it with its text on later turns.
+  // Responses items already carry their text in rawOutputItems.
+  const hasRawItems = (resp.rawOutputItems?.length ?? 0) > 0;
   const prefixBlocks = resp.content.filter(
     (b) =>
-      b.type !== "text" &&
+      (b.type !== "text" || (!hasRawItems && b.text.trim().length > 0)) &&
       b.type !== "tool_use" &&
       b.type !== "tool_result" &&
       !(b.type === "opaque" && b.responsesItem),
@@ -2763,15 +2932,10 @@ export function buildRecallFollowUpRequest(
         toolUseId: recallToolUseBlock.id,
         toolName: recallToolUseBlock.name,
         content: [
-          { type: "text", text: recallResult || "[No results found.]" },
-          ...(finalRecallRound
-            ? [
-                {
-                  type: "text" as const,
-                  text: "The recall budget for this turn has been used. Continue the user's task using the results already available. Give your best supported answer, state any remaining uncertainty, or use an available non-recall tool. Do not request recall again.",
-                },
-              ]
-            : []),
+          {
+            type: "text",
+            text: recallFollowUpText(recallResult, finalRecallRound),
+          },
         ],
       },
     ],

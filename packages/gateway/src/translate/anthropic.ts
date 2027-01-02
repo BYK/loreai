@@ -184,6 +184,14 @@ function normalizeMessageContent(content: unknown): {
   };
 }
 
+/** One block in the form this parser gives it inside a request. */
+export function normalizeAnthropicBlock(
+  raw: Record<string, unknown>,
+): GatewayContentBlock {
+  const { content, provenanceContent } = normalizeMessageContent([raw]);
+  return (provenanceContent ?? content)[0];
+}
+
 export function createAnthropicMessagesBuilder(): StreamedItemsBuilder<
   GatewayMessage[]
 > {
