@@ -4,6 +4,7 @@
     "noEmit": true
   },
   "include": [
+    "contracts/runner",
     "packages/*/src",
     "packages/*/test",
     "packages/*/script",

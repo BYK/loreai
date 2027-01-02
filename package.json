@@ -14,7 +14,7 @@
     "pnpm": "10.28.0"
   },
   "scripts": {
-    "typecheck": "pnpm -r run typecheck",
+    "typecheck": "pnpm -r run typecheck && tsc -p contracts/runner",
     "test": "vitest run && pnpm --filter @loreai/ui test",
     "pretest": "pnpm --filter @loreai/gateway run bundle",
     "test:coverage": "pnpm --filter @loreai/gateway run bundle && vitest run --coverage && pnpm --filter @loreai/ui test",
