@@ -200,6 +200,16 @@ describe("the workflow", () => {
     expect(outcome("success", "", "skipped")).toBe("fails");
   });
 
+  it("says nothing under the required name when it was cancelled", () => {
+    const [, named] =
+      /name: \$\{\{ \((.+?)\) && 'Human review \(replaced\)' \|\|/.exec(
+        workflow,
+      ) ?? [];
+    const [, excused] = /REPLACED: \$\{\{ (.+?) \}\}/.exec(workflow) ?? [];
+    expect(named).toContain("'cancelled'");
+    expect(excused).toBe(named);
+  });
+
   it("uses the names that the script and the branch rules look for", () => {
     expect(workflow).toContain(`|| '${rules.CHECK_NAME}' }}`);
     expect(workflow).toContain(`name: ${rules.APPROVAL_NAME}\n`);

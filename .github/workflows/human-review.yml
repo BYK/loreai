@@ -80,9 +80,11 @@ jobs:
 
   # The required check. It must never be skipped, because GitHub counts a skipped
   # job as passed. For a draft it has another name, so that nothing has passed
-  # yet when the draft becomes ready for review.
+  # yet when the draft becomes ready for review. Also when the run was cancelled,
+  # mostly by a newer one for the same commit: its result must not stand next to
+  # the newer one's. `name` and REPLACED have to use the same condition.
   human-review:
-    name: ${{ github.event.pull_request.draft && 'Human review (draft)' || 'Human review' }}
+    name: ${{ (needs.decide.result == 'cancelled' || needs.approve.result == 'cancelled') && 'Human review (replaced)' || github.event.pull_request.draft && 'Human review (draft)' || 'Human review' }}
     needs: [decide, approve]
     if: always()
     runs-on: ubuntu-24.04
@@ -90,10 +92,15 @@ jobs:
     steps:
       - name: Check the outcome
         env:
+          REPLACED: ${{ needs.decide.result == 'cancelled' || needs.approve.result == 'cancelled' }}
           DECIDE: ${{ needs.decide.result }}
           NEEDED: ${{ needs.decide.outputs.needed }}
           APPROVE: ${{ needs.approve.result }}
         run: |
+          if [ "$REPLACED" = "true" ]; then
+            echo "Cancelled, so this says nothing."
+            exit 0
+          fi
           if [ "$DECIDE" != "success" ]; then
             echo "::error::Could not ask for approval. See the job 'Does this need a person?'."
             exit 1
