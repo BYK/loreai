@@ -1,4 +1,576 @@
 # Changelog
+## 0.41.1
+
+Breaking changes require provider-budget migration, supported Node runtimes, updated team clients, and revised project and import APIs; automatic pacing, safer CLI actions, stronger security, and resilient responses improve daily use.
+
+### Breaking Changes 🛠
+
+Gateway pacing is now automatic by default, including when no provider\_pacing entry exists. The global daily budget has been replaced by provider-specific budgets and quota pacing; users relying on the global budget must move configuration to provider-specific budgets. An account can disable pacing with PUT /api/v1/costs/pacing using { provider, account, enabled }, except in hosted mode. Disabled accounts and API-key accounts receive no pacing delay. Pace budgets do not delay user requests, while cap budgets can; pacing may pause non-urgent background work.
+
+#### Gateway
+
+Gateway pacing is now automatic and enabled by default, with per-account controls. The global daily budget is replaced by per-provider budgets and quota pacing. Accounts relying on the global budget must move configuration to provider-specific budgets; pacing can be disabled per account through PUT /api/v1/costs/pacing, except in hosted mode.
+
+- Automatic subscription pacing with a per-account on/off switch by @BYK with @devin-ai-integration in [#2046](https://github.com/BYK/loreai/pull/2046)
+- Replace the global daily budget with per-provider budgets and quota pacing by @BYK with @devin-ai-integration in [#2027](https://github.com/BYK/loreai/pull/2027)
+
+### New Features ✨
+
+Adds richer project-scoped knowledge, safer editing and deduplication, smarter recall, and CLI safeguards, with migrations for removed routes and hosted writes.
+
+#### API
+
+Adds a session context route with per-turn gradient metadata, cursor pagination and filters for knowledge and sessions, knowledge version history, typed dedup preview and explicit apply routes, plus read-only account, team, sharing, and sync-status routes.
+
+- Session context route and per-turn gradient metadata (#1924) by @BYK with @devin-ai-integration in [#1932](https://github.com/BYK/loreai/pull/1932)
+- Cursor pagination, knowledge filters and version history by @BYK with @devin-ai-integration in [#1827](https://github.com/BYK/loreai/pull/1827)
+- Typed dedup preview and explicit dedup apply route by @BYK with @devin-ai-integration in [#1828](https://github.com/BYK/loreai/pull/1828)
+- Read-only account, team, sharing and sync status routes by @BYK with @devin-ai-integration in [#1825](https://github.com/BYK/loreai/pull/1825)
+
+#### Cch
+
+The gateway adds Claude Code billing-header signing support for seeds from versions 2.1.221 through 2.1.358, including the latest 2.1.358 seed. WORKER\_VERSION is pinned to the newest supported seed in each update.
+
+- Add seeds for Claude Code up to 2.1.358 by @github-actions in [#2181](https://github.com/BYK/loreai/pull/2181)
+- Add seeds for Claude Code up to 2.1.357 by @github-actions in [#2175](https://github.com/BYK/loreai/pull/2175)
+- Add seeds for Claude Code up to 2.1.332 by @github-actions in [#2154](https://github.com/BYK/loreai/pull/2154)
+- Add seeds for Claude Code up to 2.1.330 by @github-actions in [#2150](https://github.com/BYK/loreai/pull/2150)
+- Add seeds for Claude Code up to 2.1.329 by @github-actions in [#2148](https://github.com/BYK/loreai/pull/2148)
+- Add seeds for Claude Code up to 2.1.328 by @github-actions in [#2147](https://github.com/BYK/loreai/pull/2147)
+- Add seeds for Claude Code up to 2.1.326 by @github-actions in [#2145](https://github.com/BYK/loreai/pull/2145)
+- Add seeds for Claude Code up to 2.1.325 by @github-actions in [#2142](https://github.com/BYK/loreai/pull/2142)
+- Add seeds for Claude Code up to 2.1.323 by @github-actions in [#2139](https://github.com/BYK/loreai/pull/2139)
+- Add seeds for Claude Code up to 2.1.322 by @github-actions in [#2138](https://github.com/BYK/loreai/pull/2138)
+- Add seeds for Claude Code up to 2.1.319 by @github-actions in [#2130](https://github.com/BYK/loreai/pull/2130)
+- Add seeds for Claude Code up to 2.1.317 by @github-actions in [#2126](https://github.com/BYK/loreai/pull/2126)
+- Add seeds for Claude Code up to 2.1.316 by @github-actions in [#2121](https://github.com/BYK/loreai/pull/2121)
+- Add seeds for Claude Code up to 2.1.314 by @github-actions in [#2119](https://github.com/BYK/loreai/pull/2119)
+- Add seeds for Claude Code up to 2.1.312 by @github-actions in [#2116](https://github.com/BYK/loreai/pull/2116)
+- Add seeds for Claude Code up to 2.1.311 by @github-actions in [#2112](https://github.com/BYK/loreai/pull/2112)
+- Add seeds for Claude Code up to 2.1.310 by @github-actions in [#2102](https://github.com/BYK/loreai/pull/2102)
+- Add seeds for Claude Code up to 2.1.309 by @github-actions in [#2100](https://github.com/BYK/loreai/pull/2100)
+- Add seeds for Claude Code up to 2.1.308 by @github-actions in [#2097](https://github.com/BYK/loreai/pull/2097)
+- Add seeds for Claude Code up to 2.1.303 by @github-actions in [#2085](https://github.com/BYK/loreai/pull/2085)
+- Add seeds for Claude Code up to 2.1.302 by @github-actions in [#2075](https://github.com/BYK/loreai/pull/2075)
+- Add seeds for Claude Code up to 2.1.301 by @github-actions in [#2066](https://github.com/BYK/loreai/pull/2066)
+- Add seeds for Claude Code up to 2.1.300 by @github-actions in [#2060](https://github.com/BYK/loreai/pull/2060)
+- Add seeds for Claude Code up to 2.1.299 by @github-actions in [#2057](https://github.com/BYK/loreai/pull/2057)
+- Add seeds for Claude Code up to 2.1.296 by @github-actions in [#2019](https://github.com/BYK/loreai/pull/2019)
+- Add seeds for Claude Code up to 2.1.295 by @github-actions in [#2004](https://github.com/BYK/loreai/pull/2004)
+- Add seeds for Claude Code up to 2.1.293 by @github-actions in [#2000](https://github.com/BYK/loreai/pull/2000)
+- Add seeds for Claude Code up to 2.1.292 by @github-actions in [#1999](https://github.com/BYK/loreai/pull/1999)
+- Add seeds for Claude Code up to 2.1.291 by @github-actions in [#1995](https://github.com/BYK/loreai/pull/1995)
+- Add seeds for Claude Code up to 2.1.289 by @github-actions in [#1972](https://github.com/BYK/loreai/pull/1972)
+- Add seeds for Claude Code up to 2.1.288 by @github-actions in [#1967](https://github.com/BYK/loreai/pull/1967)
+- Add seeds for Claude Code up to 2.1.287 by @github-actions in [#1963](https://github.com/BYK/loreai/pull/1963)
+- Add seeds for Claude Code up to 2.1.286 by @github-actions in [#1961](https://github.com/BYK/loreai/pull/1961)
+- Add seeds for Claude Code up to 2.1.285 by @github-actions in [#1957](https://github.com/BYK/loreai/pull/1957)
+- Add seeds for Claude Code up to 2.1.284 by @github-actions in [#1954](https://github.com/BYK/loreai/pull/1954)
+- Add seeds for Claude Code up to 2.1.283 by @github-actions in [#1904](https://github.com/BYK/loreai/pull/1904)
+- Add seeds for Claude Code up to 2.1.282 by @github-actions in [#1894](https://github.com/BYK/loreai/pull/1894)
+- Add seeds for Claude Code up to 2.1.281 by @github-actions in [#1879](https://github.com/BYK/loreai/pull/1879)
+- Add seeds for Claude Code up to 2.1.280 by @BYK with @github-actions in [#1875](https://github.com/BYK/loreai/pull/1875)
+- Add seeds for Claude Code up to 2.1.278 by @github-actions in [#1840](https://github.com/BYK/loreai/pull/1840)
+- Add seeds for Claude Code up to 2.1.277 by @github-actions in [#1834](https://github.com/BYK/loreai/pull/1834)
+- Add seeds for Claude Code up to 2.1.276 by @github-actions in [#1795](https://github.com/BYK/loreai/pull/1795)
+- Add seeds for Claude Code up to 2.1.274 by @github-actions in [#1785](https://github.com/BYK/loreai/pull/1785)
+- Add seeds for Claude Code up to 2.1.273 by @github-actions in [#1782](https://github.com/BYK/loreai/pull/1782)
+- Add seeds for Claude Code up to 2.1.272 by @github-actions in [#1780](https://github.com/BYK/loreai/pull/1780)
+- Add seeds for Claude Code up to 2.1.270 by @BYK with @github-actions in [#1769](https://github.com/BYK/loreai/pull/1769)
+- Add seeds for Claude Code up to 2.1.269 by @github-actions in [#1761](https://github.com/BYK/loreai/pull/1761)
+- Add seeds for Claude Code up to 2.1.268 by @github-actions in [#1760](https://github.com/BYK/loreai/pull/1760)
+- Add seeds for Claude Code up to 2.1.267 by @github-actions in [#1754](https://github.com/BYK/loreai/pull/1754)
+- Add seeds for Claude Code up to 2.1.266 by @github-actions in [#1749](https://github.com/BYK/loreai/pull/1749)
+- Add seeds for Claude Code up to 2.1.263 by @github-actions in [#1706](https://github.com/BYK/loreai/pull/1706)
+- Add seeds for Claude Code up to 2.1.261 by @github-actions in [#1704](https://github.com/BYK/loreai/pull/1704)
+- Add seeds for Claude Code up to 2.1.260 by @github-actions in [#1703](https://github.com/BYK/loreai/pull/1703)
+- Add seeds for Claude Code up to 2.1.259 by @github-actions in [#1702](https://github.com/BYK/loreai/pull/1702)
+- Add seeds for Claude Code up to 2.1.258 by @github-actions in [#1699](https://github.com/BYK/loreai/pull/1699)
+- Add seeds for Claude Code up to 2.1.257 by @github-actions in [#1698](https://github.com/BYK/loreai/pull/1698)
+- Add seeds for Claude Code up to 2.1.252 by @github-actions in [#1696](https://github.com/BYK/loreai/pull/1696)
+- Add seeds for Claude Code up to 2.1.251 by @github-actions in [#1693](https://github.com/BYK/loreai/pull/1693)
+- Add seeds for Claude Code up to 2.1.250 by @github-actions in [#1692](https://github.com/BYK/loreai/pull/1692)
+- Add seeds for Claude Code up to 2.1.247 by @github-actions in [#1689](https://github.com/BYK/loreai/pull/1689)
+- Add seeds for Claude Code up to 2.1.246 by @github-actions in [#1678](https://github.com/BYK/loreai/pull/1678)
+- Add seeds for Claude Code up to 2.1.245 by @github-actions in [#1669](https://github.com/BYK/loreai/pull/1669)
+- Add seeds for Claude Code up to 2.1.241 by @github-actions in [#1666](https://github.com/BYK/loreai/pull/1666)
+- Add seeds for Claude Code up to 2.1.240 by @github-actions in [#1665](https://github.com/BYK/loreai/pull/1665)
+- Add seeds for Claude Code up to 2.1.239 by @github-actions in [#1664](https://github.com/BYK/loreai/pull/1664)
+- Add seeds for Claude Code up to 2.1.238 by @github-actions in [#1661](https://github.com/BYK/loreai/pull/1661)
+- Add seeds for Claude Code up to 2.1.237 by @github-actions in [#1658](https://github.com/BYK/loreai/pull/1658)
+- Add seeds for Claude Code up to 2.1.235 by @github-actions in [#1648](https://github.com/BYK/loreai/pull/1648)
+- Add seeds for Claude Code up to 2.1.234 by @github-actions in [#1642](https://github.com/BYK/loreai/pull/1642)
+- Add seeds for Claude Code up to 2.1.233 by @github-actions in [#1638](https://github.com/BYK/loreai/pull/1638)
+- Add seeds for Claude Code up to 2.1.232 by @github-actions in [#1635](https://github.com/BYK/loreai/pull/1635)
+- Add seeds for Claude Code up to 2.1.231 by @github-actions in [#1633](https://github.com/BYK/loreai/pull/1633)
+- Add seeds for Claude Code up to 2.1.228 by @github-actions in [#1628](https://github.com/BYK/loreai/pull/1628)
+- Add seeds for Claude Code up to 2.1.227 by @github-actions in [#1623](https://github.com/BYK/loreai/pull/1623)
+- Add seeds for Claude Code up to 2.1.226 by @BYK with @github-actions in [#1601](https://github.com/BYK/loreai/pull/1601)
+- Add seeds for Claude Code up to 2.1.225 by @github-actions in [#1600](https://github.com/BYK/loreai/pull/1600)
+- Add seeds for Claude Code up to 2.1.224 by @github-actions in [#1593](https://github.com/BYK/loreai/pull/1593)
+- Add seeds for Claude Code up to 2.1.223 by @github-actions in [#1585](https://github.com/BYK/loreai/pull/1585)
+- Add seeds for Claude Code up to 2.1.222 by @github-actions in [#1576](https://github.com/BYK/loreai/pull/1576)
+- Add seeds for Claude Code up to 2.1.221 by @github-actions in [#1566](https://github.com/BYK/loreai/pull/1566)
+
+#### CLI
+
+Upgrades and upgrade checks now show a bounded “What’s new” summary with a link to full changes, including stable and nightly version ranges. lore now uses typed Stricli routing across start, recall, data, entity, import, admin, team, sync, login/logout, lint and doctor, with existing output and exit behavior largely preserved. lore doctor adds structured JSON diagnostics. lore start requires --host instead of -H because -H is reserved for help. Destructive data commands require --yes in non-interactive and JSON modes; previews and dry runs remain available. Entity destructive commands still have no confirmation gate. Login retains --email and --no-browser, while team, import, data and entity expose their typed flag schemas.
+
+- Show release notes during upgrades by @MathurAditya724 in [#2106](https://github.com/BYK/loreai/pull/2106)
+- Migrate lore start to Stricli by @BYK in [#1651](https://github.com/BYK/loreai/pull/1651)
+- Migrate lore recall to typed Stricli command by @BYK in [#1589](https://github.com/BYK/loreai/pull/1589)
+- Confirm destructive data commands by @BYK in [#1587](https://github.com/BYK/loreai/pull/1587)
+- Migrate lore data to typed Stricli command (Phase 3C slice 1) by @BYK in [#1573](https://github.com/BYK/loreai/pull/1573)
+- Migrate lore entity to typed Stricli command (Phase 3D.4) by @BYK in [#1572](https://github.com/BYK/loreai/pull/1572)
+- Migrate lore import to typed Stricli command (Phase 3D.3e) by @BYK in [#1570](https://github.com/BYK/loreai/pull/1570)
+- Migrate lore admin to typed Stricli command (Phase 3D.3d) by @BYK in [#1569](https://github.com/BYK/loreai/pull/1569)
+- Migrate lore team to typed Stricli command (Phase 3D.3c) by @BYK in [#1565](https://github.com/BYK/loreai/pull/1565)
+- Migrate lore sync with explicit positional schema (Phase 3D.3b) by @BYK in [#1563](https://github.com/BYK/loreai/pull/1563)
+- Migrate lore login/logout to typed Stricli commands (Phase 3D.2) by @BYK in [#1559](https://github.com/BYK/loreai/pull/1559)
+- Migrate lore lint to typed Stricli command (Phase 3D.1) by @BYK in [#1558](https://github.com/BYK/loreai/pull/1558)
+- Migrate lore doctor to typed Stricli command (Phase 3A.5) by @BYK in [#1557](https://github.com/BYK/loreai/pull/1557)
+- Stricli foundation + typed output/errors + read-only migrations by @BYK in [#1554](https://github.com/BYK/loreai/pull/1554)
+
+#### Core
+
+Core adds a safe sql template helper for composing dynamic queries, including joins, filters, lists, raw identifiers, and query execution while binding interpolated values. Deduplication applies independent groups with revision checks, receipts, replay protection, conflict detection, and partial success. Token estimation now uses BPE instead of the chars/3 heuristic.
+
+- Add `sql` fragment helper for dynamic queries by @BYK with @devin-ai-integration in [#1836](https://github.com/BYK/loreai/pull/1836)
+- Reviewed dedup apply service with revision checks and receipts by @BYK with @devin-ai-integration in [#1826](https://github.com/BYK/loreai/pull/1826)
+- Switch token estimation from chars/3 heuristic to BPE via coder/ai-tokenizer by @BYK in [#1551](https://github.com/BYK/loreai/pull/1551)
+
+#### Gateway
+
+Gateway adds cross-project knowledge listing and search with scoped, sort-bound cursors. Large Anthropic, OpenAI Chat, Gemini, Responses, and Codex request bodies are streamed and incrementally parsed, with size and malformed-upload handling. GET /v1/models now selects the upstream from credential shape. Remote management can be enabled with LORE\_ALLOW\_REMOTE\_MANAGEMENT or --allow-remote-management. GitHub Copilot gpt-5.6-\* models use the Responses endpoint; other models retain Chat Completions routing. Memory preparation queues work for faster session resume with bounded retention.
+
+- Cross-project knowledge list and search API (#1917) by @BYK with @devin-ai-integration in [#1933](https://github.com/BYK/loreai/pull/1933)
+- Queue memory preparation and fast resume long sessions by @BYK in [#1902](https://github.com/BYK/loreai/pull/1902)
+- Stream large Anthropic, OpenAI Chat and Gemini request bodies by @BYK with @devin-ai-integration in [#1856](https://github.com/BYK/loreai/pull/1856)
+- Select GET /v1/models upstream from the request credential shape by @BYK with @devin-ai-integration in [#1855](https://github.com/BYK/loreai/pull/1855)
+- Stream large Responses request bodies by @BYK in [#1728](https://github.com/BYK/loreai/pull/1728)
+- Allow remote management access by @BYK in [#1662](https://github.com/BYK/loreai/pull/1662)
+- Openai-responses worker adapter for github-copilot gpt-5.6-* family by @BYK in [#1582](https://github.com/BYK/loreai/pull/1582)
+
+#### Ltm
+
+Knowledge selection now filters task-irrelevant content and ranks architecture knowledge by default, while retaining omitted content for explicit recall. Set knowledge.taskFilter: false to keep the unfiltered selection policy. Selection and prompt-rendering costs are aligned, with bounded tenant-scoped ownership checks and recovery support.
+
+- Filter task-irrelevant knowledge by default by @BYK in [#2067](https://github.com/BYK/loreai/pull/2067)
+- Rank architecture knowledge by default by @BYK in [#2036](https://github.com/BYK/loreai/pull/2036)
+
+#### Model Usage
+
+Model usage now produces daily model-tides v2 documents with inclusive UTC date filters, validation, export, and bounded output. Consented weekly snapshots can be uploaded, shared, updated, migrated, deleted, or rotated using compressed weekly-v2 reports with ownership and visibility handling.
+
+- Consented Model Tides weekly upload, share/contribute/delete by @BYK with @devin-ai-integration in [#2037](https://github.com/BYK/loreai/pull/2037)
+- Daily model-tides v2 usage document and export by @BYK with @devin-ai-integration in [#2031](https://github.com/BYK/loreai/pull/2031)
+
+#### Recall
+
+Recall now supplements exact FTS and vector results with gated fuzzy title matches when fewer results than recallLimit are found, excluding session scope and requiring knowledge plus search.fuzzyRecall (default true). Recall retrieval also uses request-owned budgets for executions, time, tokens, bytes, delivered items and stalled coverage, with a final synthesis reserve.
+
+- Gated fuzzy title leg behind FTS and vector search (#1978) by @BYK with @devin-ai-integration in [#1979](https://github.com/BYK/loreai/pull/1979)
+- Replace fixed cutoff with chain budgets by @BYK in [#1750](https://github.com/BYK/loreai/pull/1750)
+
+#### Semantic Lint
+
+Semantic lint can provide bounded connected context and holistic analysis for small complete PRs, while retaining isolated-hunk handling for oversized or truncated inputs. GitHub Actions and CLI workflows accept bounded PR metadata, with event values and explicit overrides supported. Results remain advisory, with explicit coverage and insufficient-context reporting.
+
+- Inspect bounded connected context by @BYK in [#1781](https://github.com/BYK/loreai/pull/1781)
+- Lint small PRs holistically by @BYK in [#1778](https://github.com/BYK/loreai/pull/1778)
+- Pass bounded PR context to judges by @BYK in [#1772](https://github.com/BYK/loreai/pull/1772)
+
+#### UI
+
+The UI adds project, memory, knowledge, history, evidence, session-search, sharing, recovery, usage, and dashboard workflows with richer browsing, diffs, filters, and status views. Clients using global knowledge must migrate to project-scoped or cross-project interfaces. Clients using legacy import history must use GET /api/v1/projects/:id/imports?page=&lt;cursor&gt;&amp;limit=&lt;n&gt;. In hosted mode, destructive project and dashboard writes return 403; clients must handle that refusal. Non-hosted clients can use PATCH /api/v1/projects/:id with exactly {name} to rename projects.
+
+- Clarify memory, team, and operations workflows by @MathurAditya724 in [#2110](https://github.com/BYK/loreai/pull/2110)
+- Guide project sharing and sync setup by @MathurAditya724 in [#2109](https://github.com/BYK/loreai/pull/2109)
+- Redesign the memory browser workspace by @MathurAditya724 in [#2094](https://github.com/BYK/loreai/pull/2094)
+- Add searchable project targets for session moves by @MathurAditya724 in [#2079](https://github.com/BYK/loreai/pull/2079)
+- Show knowledge history as text diffs by @MathurAditya724 in [#2078](https://github.com/BYK/loreai/pull/2078)
+- Link knowledge evidence to repository files (GitHub first) by @BYK with @devin-ai-integration in [#2025](https://github.com/BYK/loreai/pull/2025)
+- Model usage page with model-tides flow chart by @BYK with @devin-ai-integration in [#2034](https://github.com/BYK/loreai/pull/2034)
+- Apply reviewed dedup decisions with receipts and recovery by @BYK with @devin-ai-integration in [#1986](https://github.com/BYK/loreai/pull/1986)
+- Pace bars and per-card budget editor for provider budgets by @BYK with @devin-ai-integration in [#2029](https://github.com/BYK/loreai/pull/2029)
+- Duplicate review with locally stored pending decisions by @BYK with @devin-ai-integration in [#1983](https://github.com/BYK/loreai/pull/1983)
+- Account, sync and project sharing status surfaces by @BYK with @devin-ai-integration in [#1982](https://github.com/BYK/loreai/pull/1982)
+- Fuzzy matching for in-session quick search (#1948) by @BYK with @devin-ai-integration in [#1975](https://github.com/BYK/loreai/pull/1975)
+- Cross-project knowledge table and workspace search (#1917) by @BYK with @devin-ai-integration in [#1943](https://github.com/BYK/loreai/pull/1943)
+- Import history screen (UI-08 part 5) by @BYK with @devin-ai-integration in [#1914](https://github.com/BYK/loreai/pull/1914)
+- Pinned, recent and filterable projects in the sidebar by @BYK with @devin-ai-integration in [#1929](https://github.com/BYK/loreai/pull/1929)
+- Group contradictions by project by @BYK with @devin-ai-integration in [#1937](https://github.com/BYK/loreai/pull/1937)
+- Project actions — rename, move sessions, clear, delete, merge (UI-08 part 4) by @BYK with @devin-ai-integration in [#1913](https://github.com/BYK/loreai/pull/1913)
+- Add cache warming and cost intelligence by @BYK with @codex in [#1888](https://github.com/BYK/loreai/pull/1888)
+- Add contradiction review tools by @BYK in [#1880](https://github.com/BYK/loreai/pull/1880)
+- Entities list/detail + rebuild/cancel (UI-08 part 1) by @BYK with @devin-ai-integration in [#1865](https://github.com/BYK/loreai/pull/1865)
+- Show retained distillation text for expired knowledge evidence by @BYK with @devin-ai-integration in [#1864](https://github.com/BYK/loreai/pull/1864)
+- Server-side in-session search route and whole-session reader mode by @BYK with @devin-ai-integration in [#1861](https://github.com/BYK/loreai/pull/1861)
+- UI-05 knowledge detail with version history and evidence path by @BYK with @devin-ai-integration in [#1847](https://github.com/BYK/loreai/pull/1847)
+- UI-04 project page, knowledge table, session list and scoped search by @BYK with @devin-ai-integration in [#1844](https://github.com/BYK/loreai/pull/1844)
+- UI-06c busy-session fixture, in-session search and coverage labels by @BYK with @devin-ai-integration in [#1849](https://github.com/BYK/loreai/pull/1849)
+- UI-06b virtualised session reader with selection and deep links by @BYK with @devin-ai-integration in [#1846](https://github.com/BYK/loreai/pull/1846)
+- UI-06a session block model, source anchors and rendering by @BYK with @devin-ai-integration in [#1843](https://github.com/BYK/loreai/pull/1843)
+- UI-03 data contracts, IndexedDB cache and keyed stores by @BYK with @devin-ai-integration in [#1833](https://github.com/BYK/loreai/pull/1833)
+- UI-02 memory browser shell, gateway static serving, legacy dashboard removal by @BYK with @devin-ai-integration in [#1831](https://github.com/BYK/loreai/pull/1831)
+
+#### Other
+
+- (api,ui) Revision-checked knowledge edit, delete and restore by @BYK with @devin-ai-integration in [#1987](https://github.com/BYK/loreai/pull/1987)
+- (ci) Switch semantic-linter default judge from gpt-5-mini to gpt-5.6-luna by @BYK in [#1584](https://github.com/BYK/loreai/pull/1584)
+- (costs) Per-provider cost rows, quota snapshots and provider cards by @BYK with @devin-ai-integration in [#1931](https://github.com/BYK/loreai/pull/1931)
+- (dedup) Persist pending dedup review marks on the gateway by @BYK with @devin-ai-integration in [#2032](https://github.com/BYK/loreai/pull/2032)
+- (search) Fuzzy leg for knowledge search, list and sidebar filter (#1948) by @BYK with @devin-ai-integration in [#1974](https://github.com/BYK/loreai/pull/1974)
+- (sessions) Fuzzy tail for session title search (#1948) by @BYK with @devin-ai-integration in [#1981](https://github.com/BYK/loreai/pull/1981)
+- (website) Unify public pages with an illustrated quest journal by @MathurAditya724 in [#2115](https://github.com/BYK/loreai/pull/2115)
+- Expose recall as a native harness tool by @BYK in [#2065](https://github.com/BYK/loreai/pull/2065)
+- Team membership actions, review policy and sync conflict recovery (FOLK-03) by @BYK with @devin-ai-integration in [#1985](https://github.com/BYK/loreai/pull/1985)
+- Knowledge promotion requests with server-authoritative review (FOLK-02) by @BYK with @devin-ai-integration in [#1984](https://github.com/BYK/loreai/pull/1984)
+- Human-readable session titles + title search (#1921) by @BYK with @devin-ai-integration in [#1935](https://github.com/BYK/loreai/pull/1935)
+
+### Bug Fixes 🐛
+
+Safer CLI workflows, patched dependencies, and clearer runtime and team-encryption requirements reduce upgrade and maintenance risks.
+
+#### CI
+
+Semantic-lint CI now distinguishes bounded coverage from runtime health, passes LORE\_CACHE\_MODE, supports cache priming and writes, and prepares enforce:soft, enforce:strict, and enforce:off markers. The workflow restores the GitHub Copilot judge through its SDK, uses the Anthropic wire model ID anthropic/claude-haiku-4-5, and requires dedicated credentials instead of raw GITHUB\_TOKEN.
+
+- Report bounded semantic lint coverage as complete, not a runtime health failure by @BYK with @devin-ai-integration in [#1832](https://github.com/BYK/loreai/pull/1832)
+- Pass cache mode to semantic lint by @BYK in [#1713](https://github.com/BYK/loreai/pull/1713)
+- Prepare semantic lint enforcement by @BYK in [#1709](https://github.com/BYK/loreai/pull/1709)
+- Permit semantic lint cache writes by @BYK in [#1655](https://github.com/BYK/loreai/pull/1655)
+- Restore GitHub Copilot semantic judge by @BYK in [#1649](https://github.com/BYK/loreai/pull/1649)
+- Use Anthropic wire model ID by @BYK in [#1646](https://github.com/BYK/loreai/pull/1646)
+- Use dedicated semantic judge credential by @BYK in [#1645](https://github.com/BYK/loreai/pull/1645)
+
+#### CLI
+
+Destructive entity deletion, merging, alias removal, and relation removal now require --yes in non-interactive or JSON use; dedup previews remain read-only, and dedup --yes applies changes. Data previews no longer mutate projects or embeddings. CLI fixes improve invalid-credential errors, untracked-project move errors, lore lint --json output, follow-mode log streaming, and log and human-error formatting.
+
+- Enforce entity destructive-operation policy by @BYK in [#1659](https://github.com/BYK/loreai/pull/1659)
+- Gate destructive lore entity operations on --yes by @BYK in [#1652](https://github.com/BYK/loreai/pull/1652)
+- Surface invalid env credential upstreams by @BYK in [#1640](https://github.com/BYK/loreai/pull/1640)
+- Surface Project not found before Session not found for untracked move by @BYK in [#1606](https://github.com/BYK/loreai/pull/1606)
+- Make data previews side-effect free by @BYK in [#1602](https://github.com/BYK/loreai/pull/1602)
+- Unwrap trailing JSON envelope in lore lint --json (Phase 3D.1b) by @BYK in [#1581](https://github.com/BYK/loreai/pull/1581)
+- Lore logs -f streams new lines (bypass bridge for legacy's never-resolving promise) by @BYK in [#1579](https://github.com/BYK/loreai/pull/1579)
+- Trailing newline + formatHuman blank lines (Seer #7 follow-on) by @BYK in [#1556](https://github.com/BYK/loreai/pull/1556)
+
+#### Codex
+
+Codex requests now preserve native Responses context, tools, metadata, reasoning, and parallel tool-call ordering, including buffered and streamed responses. Authenticated default OpenAI requests select the Codex backend. Codex setup and launch now configure Lore’s HTTP Responses transport with WebSockets disabled, while preserving relevant settings and headers.
+
+- Preserve native Responses context and tools by @MathurAditya724 in [#2111](https://github.com/BYK/loreai/pull/2111)
+- Configure HTTP transport automatically by @MathurAditya724 in [#2059](https://github.com/BYK/loreai/pull/2059)
+
+#### Core
+
+Context management keeps suitable sessions at Layer 0 after idle resumes, rewinds, and first-prompt edits, avoiding redundant summaries. Knowledge moves preserve private scope. Confidence edits reach requested values after counter saturation. Large semantic-lint diffs are supported, while embedding cleanup, retries, worker recovery, startup maintenance, and re-chunking become more responsive and bounded.
+
+- Preserve Layer 0 after tail rewinds and first-prompt edit by @Kjaer in [#2195](https://github.com/BYK/loreai/pull/2195)
+- Gate post-idle compact on Layer-0 overflow and omit prefix when no raw messages are evicted by @Kjaer in [#2140](https://github.com/BYK/loreai/pull/2140)
+- Preserve private scope when moving knowledge by @MathurAditya724 in [#2076](https://github.com/BYK/loreai/pull/2076)
+- Honor confidence targets after counter saturation by @BYK in [#2051](https://github.com/BYK/loreai/pull/2051)
+- Move startup vector orphan discovery to idle read workers by @BYK in [#1727](https://github.com/BYK/loreai/pull/1727)
+- Diagnose temporal embedding failures and back off retries by @BYK in [#1724](https://github.com/BYK/loreai/pull/1724)
+- Keep HTTP responsive during temporal re-chunking by @BYK in [#1722](https://github.com/BYK/loreai/pull/1722)
+- Avoid temporal vec0 deletion scans by @BYK in [#1688](https://github.com/BYK/loreai/pull/1688)
+- Retire failed embedding pool slots by @BYK in [#1629](https://github.com/BYK/loreai/pull/1629)
+- Support large semantic lint diffs by @BYK in [#1626](https://github.com/BYK/loreai/pull/1626)
+- Demote embedding-worker console.warn to console.debug by @BYK in [#1598](https://github.com/BYK/loreai/pull/1598)
+- Chunk knowledge_entity_refs inserts + FK fallback by @BYK in [#1553](https://github.com/BYK/loreai/pull/1553)
+
+#### Deps
+
+Security updates address advisories in js-yaml, glob, minimatch, postcss-selector-parser, vite, DOMPurify, hono, tar, semver, es-toolkit, parse5, protobufjs, ws, cross-spawn, domutils, css-select and css-what. Some fixes require newer major versions: glob 15 removes stream APIs and Node 18 support, while domutils 4 requires related linkinator and parser updates. Malformed DOMPurify input now falls back to an empty fragment.
+
+- Patch glob, js-yaml and minimatch advisories by @BYK with @claude in [#2189](https://github.com/BYK/loreai/pull/2189)
+- Move postcss-selector-parser off the vulnerable 7.1.6 by @BYK with @claude in [#2187](https://github.com/BYK/loreai/pull/2187)
+- Patch the remaining Dependabot advisories by @BYK with @claude in [#2185](https://github.com/BYK/loreai/pull/2185)
+- Patch cross-spawn and domutils advisories by @BYK with @claude in [#2179](https://github.com/BYK/loreai/pull/2179)
+
+#### Embeddings
+
+Embedding workers now shut down without aborting the process when native inference is busy. Durable temporal embedding work recovers across upgrades and restarts while preserving foreground recall and tenant isolation. Worker pools leave CPU available for gateway work on small hosts, and cancellation no longer retires healthy workers or duplicates native batches.
+
+- Don't abort the process when shutting down a busy worker by @BYK with @claude in [#2177](https://github.com/BYK/loreai/pull/2177)
+- Recover durable backlog without starving recall by @BYK in [#1956](https://github.com/BYK/loreai/pull/1956)
+- Preserve CPU for foreground work on small hosts by @BYK in [#1901](https://github.com/BYK/loreai/pull/1901)
+- Decouple cancellation from worker lifetime by @BYK in [#1751](https://github.com/BYK/loreai/pull/1751)
+
+#### Gateway
+
+Gateway fixes improve failed-turn reporting, recall, streaming, provider compatibility, usage handling, memory preparation, and session recovery. Failed upstream turns return HTTP 502, pre-output stream failures return JSON 502, and failed-turn tokens remain billable. Provider routing, tool provenance, limits, retries, diagnostics, and long-context behavior are more consistent across Anthropic, OpenAI, Responses, Gemini, Bedrock, Codex, Copilot, and DeepSeek.
+
+- Keep provider messages out of provisional error replies by @BYK and @Kjaer with @claude in [#2197](https://github.com/BYK/loreai/pull/2197)
+- Fail the turn with 502 when the upstream finishes with "error" by @Kjaer in [#2164](https://github.com/BYK/loreai/pull/2164)
+- Leave the CUDA libraries out of the Linux npm package by @BYK with @claude in [#2194](https://github.com/BYK/loreai/pull/2194)
+- Build linux-arm64 binary on Node 24 LTS by @BYK with @claude in [#2176](https://github.com/BYK/loreai/pull/2176)
+- Replay hidden recall suffix before the next user turn by @Kjaer in [#2156](https://github.com/BYK/loreai/pull/2156)
+- Target exact Responses raw part during recall marker strip and expansion by @Kjaer in [#2155](https://github.com/BYK/loreai/pull/2155)
+- Harden recall provenance aliasing, marker stripping, and follow-up diagnostics by @Kjaer in [#2151](https://github.com/BYK/loreai/pull/2151)
+- Fix OpenAI Chat recall continuations and log sanitized follow-up errors by @Kjaer in [#2141](https://github.com/BYK/loreai/pull/2141)
+- Stop asserting usage total equality across provider validators by @Kjaer in [#2129](https://github.com/BYK/loreai/pull/2129)
+- Match Claude dot/hyphen model IDs in recall budget and stop contradiction loop on null response by @Kjaer in [#2127](https://github.com/BYK/loreai/pull/2127)
+- Return JSON errors for stream failures before output by @BYK in [#2122](https://github.com/BYK/loreai/pull/2122)
+- Recover wedged OpenCode sessions by @BYK in [#2114](https://github.com/BYK/loreai/pull/2114)
+- Stay within Anthropic's 4 cache_control breakpoint limit by @Kjaer in [#2113](https://github.com/BYK/loreai/pull/2113)
+- Restore GitHub Copilot Claude, GPT, Grok, and Gemini models by @Kjaer in [#2096](https://github.com/BYK/loreai/pull/2096)
+- Diagnose Anthropic recall continuation failures by @BYK in [#2093](https://github.com/BYK/loreai/pull/2093)
+- Recognize Claude Code opening reminders by @BYK in [#2003](https://github.com/BYK/loreai/pull/2003)
+- Make access token authentication optional by @BYK in [#2047](https://github.com/BYK/loreai/pull/2047)
+- Preserve native user envelopes after text cleanup by @BYK in [#2002](https://github.com/BYK/loreai/pull/2002)
+- Recover from tokenizer failures during preparation by @BYK in [#2001](https://github.com/BYK/loreai/pull/2001)
+- Preserve cross-provider request semantics by @BYK in [#1994](https://github.com/BYK/loreai/pull/1994)
+- Budget recall on canonical Codex routes by @BYK in [#1968](https://github.com/BYK/loreai/pull/1968)
+- Report safe worker response failures to Sentry by @BYK in [#1966](https://github.com/BYK/loreai/pull/1966)
+- Budget recall for long-context requests by @BYK in [#1965](https://github.com/BYK/loreai/pull/1965)
+- Accept rotating Copilot Responses IDs by @BYK in [#1959](https://github.com/BYK/loreai/pull/1959)
+- Prevent long-session stalls by @BYK in [#1955](https://github.com/BYK/loreai/pull/1955)
+- Preserve recall tool ownership by @BYK in [#1953](https://github.com/BYK/loreai/pull/1953)
+- Sanitize Anthropic tool schemas by @BYK in [#1945](https://github.com/BYK/loreai/pull/1945)
+- Diagnose opaque upstream 400 request shape by @BYK in [#1950](https://github.com/BYK/loreai/pull/1950)
+- Avoid full context LTM reselection on idle resume by @BYK in [#1911](https://github.com/BYK/loreai/pull/1911)
+- Use DeepSeek worker token field (#1897) by @BYK in [#1910](https://github.com/BYK/loreai/pull/1910)
+- Honor configured Anthropic upstream by @BYK in [#1903](https://github.com/BYK/loreai/pull/1903)
+- Stop losing turns on parallel recall by @BYK in [#1895](https://github.com/BYK/loreai/pull/1895)
+- Enforce a shared memory-preparation deadline by @BYK in [#1892](https://github.com/BYK/loreai/pull/1892)
+- Add safe upstream failure diagnostics by @BYK in [#1877](https://github.com/BYK/loreai/pull/1877)
+- Make foreground SSE inactivity + request deadlines configurable by @BYK in [#1876](https://github.com/BYK/loreai/pull/1876)
+- Recover principal Responses transport failures by @BYK in [#1776](https://github.com/BYK/loreai/pull/1776)
+- Distinguish principal stream failures by @BYK in [#1757](https://github.com/BYK/loreai/pull/1757)
+- Make recall schema OpenAI strict-compatible by @BYK in [#1752](https://github.com/BYK/loreai/pull/1752)
+- Preserve provider usage limits across response transformations by @BYK in [#1744](https://github.com/BYK/loreai/pull/1744)
+- Preserve large recall continuations by @BYK in [#1730](https://github.com/BYK/loreai/pull/1730)
+- Bound stale tool-use session retention by @BYK in [#1725](https://github.com/BYK/loreai/pull/1725)
+- Report worker recovery and partial failures accurately by @BYK in [#1720](https://github.com/BYK/loreai/pull/1720)
+- Bound recall recovery and diagnose repeated retrievals by @BYK in [#1719](https://github.com/BYK/loreai/pull/1719)
+- Stop Claude Code sub-agent turns from misrouting to com… by @rgutzen in [#1701](https://github.com/BYK/loreai/pull/1701)
+- Stop misclassifying forced-attribution classifier calls as coding turns by @rgutzen in [#1700](https://github.com/BYK/loreai/pull/1700)
+- Follow same-owner symlinked setup configs by @rgutzen with @Copilot in [#1697](https://github.com/BYK/loreai/pull/1697)
+- Diagnose recall continuation failures by @BYK in [#1695](https://github.com/BYK/loreai/pull/1695)
+- Self-heal missing install receipt so standalone upgrades work by @BYK in [#1677](https://github.com/BYK/loreai/pull/1677)
+- Preserve pre-stream upstream errors by @BYK in [#1667](https://github.com/BYK/loreai/pull/1667)
+- Preserve OpenAI recall continuations by @BYK in [#1663](https://github.com/BYK/loreai/pull/1663)
+- Tolerate empty Codex terminal snapshots by @BYK in [#1660](https://github.com/BYK/loreai/pull/1660)
+- Add early-flush failure diagnostics by @BYK in [#1656](https://github.com/BYK/loreai/pull/1656)
+- Keep SSE streams alive while waiting by @BYK in [#1654](https://github.com/BYK/loreai/pull/1654)
+- Accept finalized reasoning ciphertext by @BYK in [#1643](https://github.com/BYK/loreai/pull/1643)
+- Omit unsupported Haiku thinking opt-out by @BYK in [#1647](https://github.com/BYK/loreai/pull/1647)
+- Harden Responses terminal lifecycle by @BYK in [#1632](https://github.com/BYK/loreai/pull/1632)
+- Preserve provider routing options by @BYK in [#1627](https://github.com/BYK/loreai/pull/1627)
+- Harden streaming trust boundaries by @BYK in [#1625](https://github.com/BYK/loreai/pull/1625)
+- Harden Codex recall stream lifecycle by @BYK in [#1609](https://github.com/BYK/loreai/pull/1609)
+- Accept empty Codex terminal output by @BYK in [#1608](https://github.com/BYK/loreai/pull/1608)
+- Close vector readers and SQLite on graceful shutdown (#1599) by @BYK in [#1605](https://github.com/BYK/loreai/pull/1605)
+- Continue Responses streams after recall by @BYK in [#1603](https://github.com/BYK/loreai/pull/1603)
+- Stream Codex worker responses by @BYK in [#1597](https://github.com/BYK/loreai/pull/1597)
+- Route openai workers to codex-responses on ChatGPT backend by @BYK in [#1592](https://github.com/BYK/loreai/pull/1592)
+- Scope explicit openai-responses hint to supporting providers by @BYK in [#1586](https://github.com/BYK/loreai/pull/1586)
+- Early-flush streaming headers + single-flight LTM compute by @BYK in [#1580](https://github.com/BYK/loreai/pull/1580)
+- Stream recall-aware Responses to avoid provider header timeout by @BYK in [#1577](https://github.com/BYK/loreai/pull/1577)
+- Widen bedrock-runtime modelId class to include colons (#1575 follow-up) by @BYK in [#1578](https://github.com/BYK/loreai/pull/1578)
+- Proxy amazon-bedrock Converse / InvokeModel API (#1567) by @BYK in [#1575](https://github.com/BYK/loreai/pull/1575)
+- Strip context-1m beta unconditionally on worker calls (#1571) by @BYK in [#1574](https://github.com/BYK/loreai/pull/1574)
+
+#### Lint
+
+Lint diagnostics now expose judge stderr and distinguish null judge text from unparseable verdicts, making failed CI runs actionable. Judge token budgets remain sufficient even when model metadata is unavailable. A redundant typed-arrow parenthesis was removed to satisfy the formatter.
+
+- Surface judge null-text on stderr + enable LORE_DEBUG in CI by @BYK in [#1590](https://github.com/BYK/loreai/pull/1590)
+- Drop redundant parens around typed arrow in cli-lint-contract.test.ts by @BYK in [#1583](https://github.com/BYK/loreai/pull/1583)
+- Make judge budget self-contained + always log stderr by @BYK in [#1555](https://github.com/BYK/loreai/pull/1555)
+
+#### Ltm
+
+Long-term-memory retrieval now ranks knowledge for the current task and delivers task changes through bounded durable deltas while preserving relevant additions during compaction. Foreground embedding waits use a configurable 1,500 ms default deadline; timeouts fall back to FTS5, while client cancellation stops the turn.
+
+- Rank current-task knowledge and deliver task-shift deltas by @BYK in [#2018](https://github.com/BYK/loreai/pull/2018)
+- Bound foreground query embedding waits by @BYK in [#1887](https://github.com/BYK/loreai/pull/1887)
+
+#### Memory
+
+Memory receipts now show the captured revision, its current, superseded, unknown, or unavailable status, and the current entry’s confidence. Feedback is tied to exposed knowledge versions, including schema recovery for upgrades. Confidence feedback now excludes checks made before a memory is first exposed.
+
+- Preserve captured revisions in session receipts by @BYK in [#2063](https://github.com/BYK/loreai/pull/2063)
+- Pin feedback to exposed knowledge versions by @BYK in [#2055](https://github.com/BYK/loreai/pull/2055)
+- Exclude pre-exposure checks from confidence feedback by @BYK in [#2053](https://github.com/BYK/loreai/pull/2053)
+
+#### Perf
+
+Resumed sessions now reuse durable source windows and exact provenance token counts, avoiding unnecessary historical conversion and tokenization after restart. Temporal ID lookups are batched, reducing preparation and post-response work while preserving provenance, tool outputs, and no-store behavior.
+
+- Resume semantic preparation from durable source windows by @BYK in [#1726](https://github.com/BYK/loreai/pull/1726)
+- Reuse exact provenance token counts across restarts by @BYK in [#1717](https://github.com/BYK/loreai/pull/1717)
+- Batch temporal ID lookups and eliminate duplicate history preparation by @BYK in [#1714](https://github.com/BYK/loreai/pull/1714)
+
+#### Reader
+
+Reader coverage no longer shows a permanent unavailable native-transcript warning; partial-history badges appear only when applicable, with capture details available in a tooltip. Gateway user rows no longer display placeholder harness or model metadata, and supported harnesses are detected from request headers.
+
+- Drop the permanent native-transcript banner from the coverage line by @BYK with @devin-ai-integration in [#1934](https://github.com/BYK/loreai/pull/1934)
+- Drop placeholder harness/model metadata on gateway user rows by @BYK with @devin-ai-integration in [#1928](https://github.com/BYK/loreai/pull/1928)
+
+#### Responses
+
+Responses streams now exclude private recall items while maintaining valid public output coordinates and rejecting unsafe continuation indexes. Codex reasoning streams validate lifecycle state and reject malformed, untracked, sparse, or over-limit reasoning data before recall side effects.
+
+- Harden validated stream projection by @BYK in [#1775](https://github.com/BYK/loreai/pull/1775)
+- Harden Codex reasoning streams by @BYK in [#1793](https://github.com/BYK/loreai/pull/1793)
+
+#### UI
+
+The UI now shows connected memory status in green, consistently inset select arrows, and immediately refreshes knowledge counts after Keep A or Keep B contradiction decisions. Deep-linked passages remain visible, long sidebars retain their background, and Costs uses dollar formatting with cents and aligned numeric columns.
+
+- Use green for connected memory status by @MathurAditya724 in [#2108](https://github.com/BYK/loreai/pull/2108)
+- Inset select arrows consistently across the app by @MathurAditya724 in [#2107](https://github.com/BYK/loreai/pull/2107)
+- Refresh knowledge counts after contradiction decisions by @MathurAditya724 in [#2077](https://github.com/BYK/loreai/pull/2077)
+- Keep a deep-linked passage on screen while the reader settles by @BYK with @devin-ai-integration in [#2024](https://github.com/BYK/loreai/pull/2024)
+- Let the sidebar nav grow with its scrolled content by @BYK with @devin-ai-integration in [#1936](https://github.com/BYK/loreai/pull/1936)
+- Format money as $ with cents/whole-dollar precision, right-align numeric columns by @BYK with @devin-ai-integration in [#1930](https://github.com/BYK/loreai/pull/1930)
+
+#### Upgrade
+
+Delta updates now verify the exact source checksum and fall back to a full download when source metadata is missing or incompatible. macOS standalone upgrades work reliably, with longer verified-download timeouts and safer staging cleanup. Recovery rejects unsafe directories before downloading and gives channel-specific stale-receipt guidance. Nightly patches bind the exact older source version and skip publication when it is unavailable.
+
+- Verify delta source identity before patching by @MathurAditya724 in [#2090](https://github.com/BYK/loreai/pull/2090)
+- Repair native macOS standalone updates by @MathurAditya724 in [#2084](https://github.com/BYK/loreai/pull/2084)
+- Preflight standalone recovery and isolate downloads by @BYK in [#1964](https://github.com/BYK/loreai/pull/1964)
+- Bind nightly patch source versions by @BYK in [#1746](https://github.com/BYK/loreai/pull/1746)
+
+#### Website
+
+Website post and journal rows now use calmer hover states, clear focus, underlined titles and whole-row links. Setup guidance follows Install, Connect, Verify, while search and reference results provide clearer controls, metadata, examples and recovery help. Screenshots have accessible viewers and mobile layouts. The installer now runs on macOS Bash 3.2.
+
+- Replace accent-edge highlighting by @MathurAditya724 in [#2144](https://github.com/BYK/loreai/pull/2144)
+- Clarify setup, search and memory review flows by @MathurAditya724 in [#2143](https://github.com/BYK/loreai/pull/2143)
+- Replace bash 4.1 named fds so the install script runs on macOS by @BYK in [#1687](https://github.com/BYK/loreai/pull/1687)
+
+#### Other
+
+- (auth) Keep CLI and dashboard account state consistent by @MathurAditya724 in [#2058](https://github.com/BYK/loreai/pull/2058)
+- (costs) Key subscription accounts by stable account id, not token fingerprint by @BYK with @devin-ai-integration in [#2023](https://github.com/BYK/loreai/pull/2023)
+- (dedup) Deduplicate promoted shared entries by @BYK with @devin-ai-integration in [#1990](https://github.com/BYK/loreai/pull/1990)
+- (installer) Preserve descriptor identity on macOS and Bash 3.2 by @BYK in [#1729](https://github.com/BYK/loreai/pull/1729)
+- (pi) Build for the Bun runtime —         node:sqlite does not exist there by @rgutzen in [#1705](https://github.com/BYK/loreai/pull/1705)
+- (reads) Keep heavy worker failures off the gateway thread by @BYK in [#1890](https://github.com/BYK/loreai/pull/1890)
+- (recall) Accept valid recovery outputs by @BYK in [#1893](https://github.com/BYK/loreai/pull/1893)
+- (runtime) Require Node.js 22.16 for node:sqlite FTS5 by @BYK with @devin-ai-integration in [#2042](https://github.com/BYK/loreai/pull/2042)
+- (setup) Detect Codex desktop and report skipped apps by @MathurAditya724 in [#2062](https://github.com/BYK/loreai/pull/2062)
+- (sync) Stop trusting the server about encryption keys by @BYK with @claude in [#2190](https://github.com/BYK/loreai/pull/2190)
+- Update vulnerable dependencies by @BYK in [#2153](https://github.com/BYK/loreai/pull/2153)
+- Use tsx for CCH version check by @BYK in [#2099](https://github.com/BYK/loreai/pull/2099)
+- Preserve complete knowledge and recover malformed Unicode sessions by @BYK in [#1952](https://github.com/BYK/loreai/pull/1952)
+- Stream long session resumes through gateway by @BYK in [#1871](https://github.com/BYK/loreai/pull/1871)
+- Enable provider diagnostics by default by @BYK in [#1867](https://github.com/BYK/loreai/pull/1867)
+- Omit Copilot Responses temperature by @BYK in [#1644](https://github.com/BYK/loreai/pull/1644)
+- Stabilize semantic lint execution by @BYK in [#1641](https://github.com/BYK/loreai/pull/1641)
+- Make setup and uninstall reversible by @BYK in [#1637](https://github.com/BYK/loreai/pull/1637)
+- Make semantic lint fail closed by @BYK in [#1620](https://github.com/BYK/loreai/pull/1620)
+- Keep SEA binaries within postject limits by @BYK in [#1596](https://github.com/BYK/loreai/pull/1596)
+
+### Documentation 📚
+
+Documentation clarifies local CLI setup, UI boundaries, and Copilot action requirements.
+
+- (cli) Clarify local gateway startup by @BYK in [#1789](https://github.com/BYK/loreai/pull/1789)
+- (ui) UI-01 API inventory, gateway baseline, and Solid compatibility smoke project by @BYK with @devin-ai-integration in [#1830](https://github.com/BYK/loreai/pull/1830)
+- Explain Copilot action runtime by @BYK in [#1650](https://github.com/BYK/loreai/pull/1650)
+
+### Internal Changes 🔧
+
+Dependency updates remove installed vulnerabilities, while Sentry v11 applies stricter privacy handling to gateway and Supabase telemetry.
+
+#### Core
+
+Direct gateway clients now negotiate and replay verified suffix continuations. Knowledge retrieval hydrates only eligible candidates after lightweight ranking, reducing large-project latency. Temporal embedding work uses a durable bounded queue. Internal changes also isolate temporary databases, compose list SQL safely, and split embedding components without changing the public API.
+
+- Enable suffix continuations for direct gateway clients by @BYK in [#2105](https://github.com/BYK/loreai/pull/2105)
+- Hydrate only eligible knowledge candidates by @BYK in [#2103](https://github.com/BYK/loreai/pull/2103)
+- Isolate temporary databases by @BYK in [#1866](https://github.com/BYK/loreai/pull/1866)
+- Build list-query SQL with the sql fragment helper by @BYK with @devin-ai-integration in [#1841](https://github.com/BYK/loreai/pull/1841)
+- Split embedding runtime, pools, and backfills by @BYK in [#1766](https://github.com/BYK/loreai/pull/1766)
+- Persist and bound temporal embedding work by @BYK in [#1691](https://github.com/BYK/loreai/pull/1691)
+
+#### Deps
+
+Updated Hono and DOMPurIFY across the root, gateway, and UI packages; also updated smol-toml, sharp, and Mermaid. Dependabot alert remediation upgraded affected dependencies, including Vitest, Astro, sharp, and related Astro packages, and removed vulnerable code from the installed dependency tree.
+
+- Bump the npm_and_yarn group across 3 directories with 2 updates by @BYK with @dependabot in [#2101](https://github.com/BYK/loreai/pull/2101)
+- Bump smol-toml from 1.8.0 to 1.9.0 in the npm_and_yarn group across 1 directory by @dependabot in [#2061](https://github.com/BYK/loreai/pull/2061)
+- Bump sharp from 0.35.4 to 0.35.5 in the npm_and_yarn group across 1 directory by @dependabot in [#2044](https://github.com/BYK/loreai/pull/2044)
+- Bump the npm_and_yarn group across 2 directories with 1 update by @dependabot in [#1977](https://github.com/BYK/loreai/pull/1977)
+- Fix Dependabot alerts by @BYK with @devin-ai-integration in [#1792](https://github.com/BYK/loreai/pull/1792)
+- Bump the npm_and_yarn group across 2 directories with 1 update by @dependabot in [#1594](https://github.com/BYK/loreai/pull/1594)
+
+#### Deps Dev
+
+Updated the development dependency set: tar moved from 8.2.1 to 8.2.2, Vite from 8.3.0 to 8.3.3, and undici from 8.9.0 to 8.10.2 and from 7.28.0 to 7.29.0.
+
+- Bump tar from 8.2.1 to 8.2.2 in the npm_and_yarn group across 1 directory by @dependabot in [#2188](https://github.com/BYK/loreai/pull/2188)
+- Bump vite from 8.3.0 to 8.3.3 in the npm_and_yarn group across 1 directory by @dependabot in [#2091](https://github.com/BYK/loreai/pull/2091)
+- Bump undici from 8.9.0 to 8.10.2 in the npm_and_yarn group across 1 directory by @dependabot in [#1958](https://github.com/BYK/loreai/pull/1958)
+- Bump undici from 7.28.0 to 7.29.0 in the npm_and_yarn group across 1 directory by @dependabot in [#1562](https://github.com/BYK/loreai/pull/1562)
+
+#### Gateway
+
+Gateway internals were reorganized without intended route or cursor behavior changes. Cursor decoding now shares validation and pinned wire formats. HTTP routing uses modular Hono routes and a central registry, while UI assets use a directory-based SEA embedding path. Lint no longer pre-warms models.dev, and lint evaluation now uses github-copilot instead of github-models, including updated defaults and CI permissions.
+
+- Don't tie the upgrade note tests to one version by @BYK with @claude in [#2192](https://github.com/BYK/loreai/pull/2192)
+- Make the UI contract fixtures independent of embedding speed by @BYK with @claude in [#2180](https://github.com/BYK/loreai/pull/2180)
+- Shared cursor binding helper and pinned cursor wire formats by @BYK with @devin-ai-integration in [#1949](https://github.com/BYK/loreai/pull/1949)
+- Split Hono routes into modules behind a central route registry by @BYK with @devin-ai-integration in [#1851](https://github.com/BYK/loreai/pull/1851)
+- Route HTTP through Hono, behaviour-preserving by @BYK with @devin-ai-integration in [#1842](https://github.com/BYK/loreai/pull/1842)
+- Embed the UI tree as a fossilize directory asset by @BYK with @devin-ai-integration in [#1837](https://github.com/BYK/loreai/pull/1837)
+- Drop redundant models.dev pre-warm in lint CLI by @BYK in [#1595](https://github.com/BYK/loreai/pull/1595)
+- Drop github-models, route lint judge through github-copilot by @BYK in [#1550](https://github.com/BYK/loreai/pull/1550)
+
+#### UI
+
+UI behavior is more consistent across history, session, form, and confirmation views. History and session controls now provide shared selection, keyboard navigation, responsive layouts, and retained panel state. Forms and action buttons share styling while preserving validation and decimal input. Shared confirmation dialogs retain existing validation, retry, and dismissal behavior. Playwright coverage now checks migrations, routes, accessibility, responsive behavior, and hostile content.
+
+- Use a shared toggle group for history views by @MathurAditya724 in [#2082](https://github.com/BYK/loreai/pull/2082)
+- Consolidate shared confirmation dialogs by @MathurAditya724 in [#2083](https://github.com/BYK/loreai/pull/2083)
+- Use shared tabs for the session reader by @MathurAditya724 in [#2081](https://github.com/BYK/loreai/pull/2081)
+- Reuse shared form fields and action buttons by @MathurAditya724 in [#2080](https://github.com/BYK/loreai/pull/2080)
+- UI-07 Playwright gate, fixture review and P1 measurements by @BYK with @devin-ai-integration in [#1912](https://github.com/BYK/loreai/pull/1912)
+
+#### Other
+
+- (cch-seed) Invoke vitest directly so the cch test filter applies by @BYK with @devin-ai-integration in [#1839](https://github.com/BYK/loreai/pull/1839)
+- (cli) Cover local mode warning and stabilize Windows cleanup by @BYK in [#1790](https://github.com/BYK/loreai/pull/1790)
+- (gradient) Reuse exact visible-content token counts by @BYK in [#2104](https://github.com/BYK/loreai/pull/2104)
+- (installer) Move installation into the standalone CLI by @BYK in [#1743](https://github.com/BYK/loreai/pull/1743)
+- (publish) Honour the publish issue's target checklist by @BYK with @devin-ai-integration in [#1791](https://github.com/BYK/loreai/pull/1791)
+- (release) Enable Craft AI changelog summaries by @MathurAditya724 and @BYK in [#2117](https://github.com/BYK/loreai/pull/2117)
+- (workers) Bound read-pool queues and prioritize foreground reads by @BYK in [#1891](https://github.com/BYK/loreai/pull/1891)
+- Don't block merges when GitHub has no macOS machine by @BYK with @claude in [#2186](https://github.com/BYK/loreai/pull/2186)
+- Merge routine cch seed PRs automatically once CI passes by @BYK with @claude in [#2182](https://github.com/BYK/loreai/pull/2182)
+- Download craft without the rate-limited GitHub API by @BYK with @claude in [#2178](https://github.com/BYK/loreai/pull/2178)
+- Use native embeddings for semantic lint by @BYK in [#2125](https://github.com/BYK/loreai/pull/2125)
+- Replace Codecov action with Sentry Coverage Action by @BYK in [#1908](https://github.com/BYK/loreai/pull/1908)
+- Offload and throttle idle temporal pruning by @BYK in [#1905](https://github.com/BYK/loreai/pull/1905)
+- Upgrade Sentry SDK to v11 by @BYK in [#1889](https://github.com/BYK/loreai/pull/1889)
+- Shard vitest in CI, add fast-check batteries, prune vacuous tests by @BYK with @devin-ai-integration in [#1862](https://github.com/BYK/loreai/pull/1862)
+- Ignore .sentryclirc by @BYK in [091800d7](https://github.com/BYK/loreai/commit/091800d7a698549eb623b900f6921e937cecc31c)
+
+### Other
+
+Responses recover from semantic recall errors, while large-session failures become safer and diagnostics more privacy-conscious.
+
+- Let Responses recall recover from invalid tool arguments by @BYK in [#1909](https://github.com/BYK/loreai/pull/1909)
+- Recover large sessions after memory preparation timeouts by @BYK in [#1906](https://github.com/BYK/loreai/pull/1906)
+- Diagnose principal Responses failures around recall by @BYK in [#1907](https://github.com/BYK/loreai/pull/1907)
+- Fix UI fallback inside host SEA executables by @BYK in [#1872](https://github.com/BYK/loreai/pull/1872)
+- Fix UI bootstrap for source-loaded plugins by @BYK in [#1870](https://github.com/BYK/loreai/pull/1870)
+- Preserve encrypted reasoning on stable gradient layers by @BYK in [#1868](https://github.com/BYK/loreai/pull/1868)
+- Add semantic-lint labeled replay evaluation by @BYK in [#1786](https://github.com/BYK/loreai/pull/1786)
+- Add bounded counterevidence semantic lint verification by @BYK in [#1783](https://github.com/BYK/loreai/pull/1783)
+- Fix OpenCode lifecycle regression and SIGTERM shutdown by @BYK in [#1768](https://github.com/BYK/loreai/pull/1768)
+- Dispose embedded Lore gateway with OpenCode by @BYK in [#1767](https://github.com/BYK/loreai/pull/1767)
+- Handle gateway signals early and own worker teardown by @BYK in [#1764](https://github.com/BYK/loreai/pull/1764)
+
 ## 0.40.0
 
 ### New Features ✨
