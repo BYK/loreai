@@ -47,6 +47,9 @@ export const MAX_SEALED_BYTES = 768 * 1024;
 const WRAP_MEMBER = 2;
 const WRAP_KEY_SERVICE = 4;
 
+const join = (...parts: Uint8Array[]): Uint8Array =>
+  new Uint8Array(Buffer.concat(parts));
+
 const b64url = (bytes: Uint8Array): string =>
   Buffer.from(bytes).toString("base64url");
 
@@ -119,12 +122,12 @@ export function signBlock(
   body: Uint8Array,
 ): Uint8Array {
   if (place.revision < 1) throw new Error("revisions count from 1");
-  return Buffer.concat([
+  return join(
     Uint8Array.of(BLOCK_VERSION),
     signer.publicKey,
     signBytes(signer, signedBytes(place, body)),
     body,
-  ]);
+  );
 }
 
 /** Throws unless the key named in the block signed it, for exactly this place. */
@@ -132,9 +135,9 @@ export function openBlock(place: Place, block: Uint8Array): SignedBody {
   if (block.length < BLOCK_HEADER_LEN) throw new Error("record: too short");
   if (block[0] !== BLOCK_VERSION)
     throw new Error(`record: unknown version ${block[0]}`);
-  const signer = block.slice(1, 1 + KEY_LEN);
+  const signer = new Uint8Array(block.subarray(1, 1 + KEY_LEN));
   const signature = block.subarray(1 + KEY_LEN, BLOCK_HEADER_LEN);
-  const body = block.slice(BLOCK_HEADER_LEN);
+  const body = new Uint8Array(block.subarray(BLOCK_HEADER_LEN));
   if (!verifyBytes(signer, signedBytes(place, body), signature))
     throw new Error("record: the signature is wrong");
   return { signer, body };
@@ -269,12 +272,12 @@ export function wrapForKeyService(
     },
     key,
   );
-  return Buffer.concat([
+  return join(
     Uint8Array.of(WRAP_KEY_SERVICE),
     signer.publicKey,
     signBytes(signer, serviceWrapBytes(ctx, sealed)),
     sealed,
-  ]);
+  );
 }
 
 /**
@@ -286,9 +289,9 @@ export function checkServiceWrap(
   wrapped: Uint8Array,
   ctx: WrapContext,
 ): Uint8Array {
-  if (wrapped[0] !== WRAP_KEY_SERVICE || wrapped.length <= BLOCK_HEADER_LEN)
+  if (wrapped[0] !== WRAP_KEY_SERVICE)
     throw new Error("wrapped key: not for a key service");
-  const sealed = wrapped.slice(BLOCK_HEADER_LEN);
+  const sealed = new Uint8Array(wrapped.subarray(BLOCK_HEADER_LEN));
   const signature = wrapped.subarray(1 + KEY_LEN, BLOCK_HEADER_LEN);
   if (!verifyBytes(signer, serviceWrapBytes(ctx, sealed), signature))
     throw new Error("wrapped key: does not prove who made it");

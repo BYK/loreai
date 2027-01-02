@@ -81,7 +81,8 @@ Writers put several messages of one thread into one record where they can. Check
 takes about 0.1 ms, which adds up over 100,000 messages.
 
 IDs are random, or belong to the thing itself. They are never made from the content, because the
-server could then check a guess.
+server could then check a guess. For the same reason, no hash of the content may be stored beside a
+record, unless it is made with a key.
 
 ### Labels
 
@@ -131,7 +132,8 @@ previous: envelope(scope key, version, list("lore-previous-key-v1", scope, u32(v
 
 Each holds one 32-byte key. Whoever can open the newest version follows `previous` back to the
 first one. So a new member, a new company key or a backup key opens older records too, without
-sealing anything again. Version 1 has no `previous`, and neither have company keys.
+sealing anything again. A scope's first version has no `previous`, and company keys
+never have one.
 
 Methods `0x01` and `0x03` are older. They are read where they exist, and no longer written.
 Invites keep today's `eph:…` recipients.

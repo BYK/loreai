@@ -10,7 +10,7 @@ import {
 } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
-import { buildAad, open, parseHeader } from "../src/crypto/envelope";
+import { buildAad, open, parseHeader, seal } from "../src/crypto/envelope";
 import {
   identityPublicKey,
   unwrapDekAuthenticated,
@@ -190,15 +190,36 @@ describe("sealed records", () => {
     expect(() => openBlock(place, block)).toThrow("unknown version 2");
   });
 
-  test("refuses what the server would not take", () => {
+  test("takes records up to the size that the server takes", () => {
     const [x] = examples.opens;
-    const body = new Uint8Array(MAX_SEALED_BYTES);
+    const sealed = (size: number) =>
+      sealRecord(keyFor(x), 1, x.place, signer("ana"), new Uint8Array(size));
+    const overhead = sealed(0).length;
+    expect(sealed(MAX_SEALED_BYTES - overhead).length).toBe(MAX_SEALED_BYTES);
+    expect(() => sealed(MAX_SEALED_BYTES - overhead + 1)).toThrow("too large");
+  });
+
+  test("refuses revisions that don't fit their field", () => {
+    const [{ place }] = examples.opens;
+    const at = (revision: number) =>
+      signBlock({ ...place, revision }, signer("ana"), utf8("x"));
+    const newest = { ...place, revision: 0xffffffff };
+    expect(openBlock(newest, at(newest.revision)).body).toEqual(utf8("x"));
+    expect(() => at(0)).toThrow("count from 1");
+    expect(() => at(1.5)).toThrow("must be a uint32");
+    expect(() => at(2 ** 32)).toThrow("must be a uint32");
     expect(() =>
-      sealRecord(keyFor(x), 1, x.place, signer("ana"), body),
-    ).toThrow("too large");
-    expect(() =>
-      signBlock({ ...x.place, revision: 0 }, signer("ana"), body),
-    ).toThrow("count from 1");
+      openPreviousKey(new Uint8Array(32), "s", -1, new Uint8Array(0)),
+    ).toThrow("must be a uint32");
+  });
+
+  test("refuses keys and blocks of the wrong size", () => {
+    const [{ place }] = examples.opens;
+    expect(() => recordKey(new Uint8Array(31), "s", "t")).toThrow("32 bytes");
+    expect(() => signingKeypair(new Uint8Array(33))).toThrow("32 bytes");
+    expect(() => openBlock(place, new Uint8Array([1]))).toThrow("too short");
+    const block = signBlock(place, signer("ana"), new Uint8Array());
+    expect(openBlock(place, block).body).toHaveLength(0);
   });
 });
 
@@ -302,6 +323,43 @@ describe("sealed keys", () => {
     ).toThrow("does not prove who made it");
   });
 
+  test("refuses keys of the wrong size, and other methods for a key service", () => {
+    const key = bytes(examples.keys["2"]);
+    const signer = signingKeypair(bytes(examples.people.ana.secret));
+    const { public_spki, recipient } = examples.key_service;
+    const ctx = { scopeId: "s", memberUserId: recipient, keyEpoch: 2 };
+    const short = new Uint8Array(31);
+    expect(() => sealPreviousKey(key, "s", 2, short)).toThrow("32 bytes");
+    expect(() =>
+      wrapForKeyService(signer, bytes(public_spki), short, ctx),
+    ).toThrow("32 bytes");
+
+    const aad = buildAad(
+      "lore-previous-key-v1",
+      "s",
+      new Uint8Array([0, 0, 0, 2]),
+    );
+    const sealed = seal(key, short, aad, { keyEpoch: 2 });
+    expect(() => openPreviousKey(key, "s", 2, sealed)).toThrow("32 bytes");
+
+    const wrapped = wrapForKeyService(signer, bytes(public_spki), key, ctx);
+    wrapped[0] = 2;
+    expect(() => checkServiceWrap(signer.publicKey, wrapped, ctx)).toThrow(
+      "not for a key service",
+    );
+  });
+
+  test("a scope's first version may be 0, as in today's teams", () => {
+    const signer = signingKeypair(bytes(examples.people.ana.secret));
+    const { public_spki, recipient } = examples.key_service;
+    const ctx = { scopeId: "s", memberUserId: recipient, keyEpoch: 0 };
+    const key = bytes(examples.keys["1"]);
+    const wrapped = wrapForKeyService(signer, bytes(public_spki), key, ctx);
+    expect(
+      keyService(checkServiceWrap(signer.publicKey, wrapped, ctx)),
+    ).toEqual(Buffer.from(key));
+  });
+
   test("still writes each kind", async () => {
     const ana = examples.people.ana;
     const secretKey = bytes(ana.secret);
@@ -340,6 +398,8 @@ describe("sealed keys", () => {
               );
       expect(made.length).toBe(bytes(x.sealed).length);
       expect(made[0]).toBe(bytes(x.sealed)[0]);
+      if (x.method === "previous")
+        expect(parseHeader(made).keyEpoch).toBe(x.version);
       expect(hex(await openKey({ ...x, sealed: hex(made) }))).toBe(x.opens_to);
     }
   });
