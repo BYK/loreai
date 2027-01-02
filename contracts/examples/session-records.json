@@ -1,0 +1,629 @@
+{
+  "about": "Session records that every reader must accept or refuse. See ../session-record.md.",
+  "ids": [
+    {
+      "harness": "claude-code",
+      "session": "5e551011-0000-4000-8000-000000000001",
+      "entry": "e0000000-0000-4000-8000-000000000001",
+      "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+      "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s"
+    },
+    {
+      "harness": "codex",
+      "session": "019b7e00-0000-7000-8000-000000000002",
+      "line": "{\"timestamp\":\"2026-01-02T10:00:09.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}}",
+      "entry": "9lofPTy6xS23FwEG3QwHEAFSdHSpGXbc7BRk_VAW-y4",
+      "id": "sg2cELdmQRrFIxgnLtEeqIikQt22jf9ObjHhYUib87s",
+      "thread": "jDD_igwxf3b58v8uzUvi2CJmIxkbPFQDLByTJ7kCHnU"
+    }
+  ],
+  "accepted": [
+    {
+      "name": "a person writes, with an image",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "the agent thinks and calls a tool",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "EIwG3C2Up8G6tKWtCHCnCadD7DevHlsWe_uQaW31iKM",
+        "at": 1767348002000,
+        "after": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "sender": {
+          "type": "agent",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001",
+          "model": "claude-opus-5-6"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000002"
+        },
+        "parts": [
+          {
+            "type": "thinking",
+            "text": "Look at the test first."
+          },
+          {
+            "type": "call",
+            "call": "toolu_01",
+            "tool": "Bash",
+            "title": "Run the login test",
+            "input": "{\"command\":\"pnpm test login\"}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "the tool's output belongs to the agent, although Claude Code files it under \"user\"",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "1F34hmI1zA9cOd29maRAn_CzriMxXJN6ILgsbI7O7rk",
+        "at": 1767348004000,
+        "after": "EIwG3C2Up8G6tKWtCHCnCadD7DevHlsWe_uQaW31iKM",
+        "sender": {
+          "type": "agent",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001",
+          "model": "claude-opus-5-6"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000003"
+        },
+        "parts": [
+          {
+            "type": "output",
+            "call": "toolu_01",
+            "text": "1 failed\n[...]\nexpected 200, got 401",
+            "error": true,
+            "clipped": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "the agent changes one file and adds another",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "RL7nsFNvi1TNg2oSMnEliwRrtRXXWvSXee7oIRqqjaI",
+        "at": 1767348006000,
+        "after": "1F34hmI1zA9cOd29maRAn_CzriMxXJN6ILgsbI7O7rk",
+        "sender": {
+          "type": "agent",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001",
+          "model": "claude-opus-5-6"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000004"
+        },
+        "parts": [
+          {
+            "type": "call",
+            "call": "toolu_02",
+            "tool": "Edit",
+            "title": "Edit src/login.ts",
+            "input": "",
+            "changes": [
+              {
+                "path": "src/login.ts",
+                "before": "ttl = 0",
+                "after": "ttl = 60"
+              },
+              {
+                "path": "src/ttl.ts",
+                "after": "export const ttl = 60;\n"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "another person answers the agent's question in Lore's app",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "01980000-0000-7000-8000-000000000001",
+        "at": 1767348008000,
+        "after": "RL7nsFNvi1TNg2oSMnEliwRrtRXXWvSXee7oIRqqjaI",
+        "sender": {
+          "type": "person",
+          "account": "bbbbbbbb-0000-4000-8000-000000000002"
+        },
+        "source": {
+          "harness": "lore"
+        },
+        "parts": [
+          {
+            "type": "answer",
+            "call": "toolu_03",
+            "text": "Yes, 60 seconds is fine."
+          }
+        ]
+      }
+    },
+    {
+      "name": "Codex goes on in the same thread, and its file gives neither an ID nor a model",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "sg2cELdmQRrFIxgnLtEeqIikQt22jf9ObjHhYUib87s",
+        "at": 1767348009000,
+        "after": "01980000-0000-7000-8000-000000000001",
+        "sender": {
+          "type": "agent",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "codex",
+          "session": "019b7e00-0000-7000-8000-000000000002",
+          "entry": "9lofPTy6xS23FwEG3QwHEAFSdHSpGXbc7BRk_VAW-y4"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Done."
+          }
+        ]
+      }
+    },
+    {
+      "name": "a turn that did not end normally",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "01980000-0000-7000-8000-000000000002",
+        "at": 1767348009500,
+        "sender": {
+          "type": "service",
+          "name": "lore",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "lore"
+        },
+        "parts": [
+          {
+            "type": "end",
+            "reason": "failed",
+            "text": "Signed out"
+          }
+        ]
+      }
+    },
+    {
+      "name": "nobody is signed in, and the time is unknown",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "VYYUHvaELYNiRU0AVgOcCVnYLb94llXhvMKJX8ngygM",
+        "sender": {
+          "type": "person"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000005"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Thanks"
+          }
+        ]
+      }
+    },
+    {
+      "name": "fields and parts from a later version are kept",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "zr3qqNBT382ZUkvuvZyrtlM0ho6OB57Nz6XMuHtBzdo",
+        "at": 1767348000000,
+        "mood": "good",
+        "sender": {
+          "type": "agent",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001",
+          "model": "claude-opus-5-6",
+          "effort": "high"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000006"
+        },
+        "parts": [
+          {
+            "type": "hologram",
+            "data": [1, 2]
+          },
+          {
+            "type": "text",
+            "text": "See above.",
+            "language": "en"
+          }
+        ]
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "no thread",
+      "record": {
+        "v": 1,
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "no project",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "no sender",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a sender of an unknown type",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "admin",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "an unknown version",
+      "record": {
+        "v": 2,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "an ID with a space",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "a b",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "an ID of 65 characters",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a time that is not a whole number",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1.5,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text",
+            "text": "Why does the login test fail? 🧪 ğüş"
+          },
+          {
+            "type": "file",
+            "media": "image/png",
+            "name": "error.png",
+            "bytes": 19,
+            "sha256": "EJvEEC35QdJccAgkUUAj_A9-zmodOJ4xMwRq5vJweT4",
+            "records": ["f11e0000-0000-4000-8000-000000000001"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "an agent that answers for a person",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "agent",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001",
+          "model": "claude-opus-5-6"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "answer",
+            "call": "toolu_03",
+            "text": "Yes"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tool output under a person's name",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "output",
+            "call": "toolu_01",
+            "text": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a known part without its text",
+      "record": {
+        "v": 1,
+        "thread": "BWbGntp4O05BKP_kQ7zVQC_g01u2FzeRrzL5ztbKi3s",
+        "project": "11111111-0000-4000-8000-000000000001",
+        "id": "wV_VdAxlenVvxc5dGBMFyQE0ZP_yOXu03XPsSVTubH8",
+        "at": 1767348000000,
+        "sender": {
+          "type": "person",
+          "account": "aaaaaaaa-0000-4000-8000-000000000001"
+        },
+        "source": {
+          "harness": "claude-code",
+          "session": "5e551011-0000-4000-8000-000000000001",
+          "entry": "e0000000-0000-4000-8000-000000000001"
+        },
+        "parts": [
+          {
+            "type": "text"
+          }
+        ]
+      }
+    }
+  ]
+}
