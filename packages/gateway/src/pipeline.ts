@@ -20889,65 +20889,8 @@ async function handleProvisionalConversationTurn(
     return sanitizedUpstreamErrorResponse(upstreamResponse);
   }
 
-  let accumulated: GatewayResponse;
-  let upstreamErrorMessage: string | undefined;
-  try {
-    accumulated = req.stream
-      ? forwarded.effectiveProtocol === "openai-responses"
-        ? await accumulateResponsesSSEStream(upstreamResponse, {
-            ...foregroundSSEStreamOptions(abortScope.signal),
-            validation: req.codex ? "codex" : "public",
-            pinResponseId: forwarded.pinResponseId,
-            stopAtTerminal: true,
-            requireCompletedTerminal: true,
-          })
-        : forwarded.effectiveProtocol === "openai"
-          ? await accumulateOpenAISSEStream(upstreamResponse, {
-              ...foregroundSSEStreamOptions(abortScope.signal),
-              strict: true,
-              stopAtTerminal: true,
-              consumeUntilDone: true,
-              allowPostTerminalNoop: isOpenCodeZenOpenAIStream(
-                requestUpstream.route,
-              ),
-              onValidatedEvent: (_event, data) => {
-                if (data === "[DONE]") return;
-                const frame = JSON.parse(data) as {
-                  error?: { message?: unknown };
-                  choices?: Array<{
-                    finish_reason?: string | null;
-                    error?: { message?: unknown };
-                  }>;
-                };
-                const choice = frame.choices?.[0];
-                const message = choice?.error?.message ?? frame.error?.message;
-                if (typeof message === "string" && message.trim()) {
-                  upstreamErrorMessage = message.trim().slice(0, 2048);
-                }
-              },
-            })
-          : forwarded.effectiveProtocol === "gemini"
-            ? await accumulateGeminiSSEStream(upstreamResponse, {
-                ...foregroundSSEStreamOptions(abortScope.signal),
-                strict: true,
-                stopAtTerminal: true,
-              })
-            : await accumulateSSEResponse(upstreamResponse, {
-                ...foregroundSSEStreamOptions(abortScope.signal),
-                strict: true,
-                stopAtTerminal: true,
-              })
-      : await accumulateNonStreamResponse(
-          upstreamResponse,
-          forwarded.effectiveProtocol,
-          req.codex === true,
-          abortScope.signal,
-          true,
-          forwarded.pinResponseId,
-        );
-  } catch (error) {
-    abortScope.dispose();
-    if (!(error instanceof ResponsesTerminalError)) throw error;
+  // Bill a failed provisional turn without committing the session it would adopt.
+  const accountFailedTurn = (response: GatewayResponse): void => {
     scheduleStreamingPostResponse(
       identified.sessionID,
       requestGeneration,
@@ -20971,7 +20914,7 @@ async function handleProvisionalConversationTurn(
           return;
         }
         accountUnsuccessfulResponse(
-          error.response,
+          response,
           identified.sessionID,
           conversationTTLForAccounting(identified.sessionID),
           undefined,
@@ -20988,6 +20931,52 @@ async function handleProvisionalConversationTurn(
       true,
       requestCredentialFingerprint(req.rawHeaders, config) ?? undefined,
     );
+  };
+
+  let accumulated: GatewayResponse;
+  try {
+    accumulated = req.stream
+      ? forwarded.effectiveProtocol === "openai-responses"
+        ? await accumulateResponsesSSEStream(upstreamResponse, {
+            ...foregroundSSEStreamOptions(abortScope.signal),
+            validation: req.codex ? "codex" : "public",
+            pinResponseId: forwarded.pinResponseId,
+            stopAtTerminal: true,
+            requireCompletedTerminal: true,
+          })
+        : forwarded.effectiveProtocol === "openai"
+          ? await accumulateOpenAISSEStream(upstreamResponse, {
+              ...foregroundSSEStreamOptions(abortScope.signal),
+              strict: true,
+              stopAtTerminal: true,
+              consumeUntilDone: true,
+              allowPostTerminalNoop: isOpenCodeZenOpenAIStream(
+                requestUpstream.route,
+              ),
+            })
+          : forwarded.effectiveProtocol === "gemini"
+            ? await accumulateGeminiSSEStream(upstreamResponse, {
+                ...foregroundSSEStreamOptions(abortScope.signal),
+                strict: true,
+                stopAtTerminal: true,
+              })
+            : await accumulateSSEResponse(upstreamResponse, {
+                ...foregroundSSEStreamOptions(abortScope.signal),
+                strict: true,
+                stopAtTerminal: true,
+              })
+      : await accumulateNonStreamResponse(
+          upstreamResponse,
+          forwarded.effectiveProtocol,
+          req.codex === true,
+          abortScope.signal,
+          true,
+          forwarded.pinResponseId,
+        );
+  } catch (error) {
+    abortScope.dispose();
+    if (!(error instanceof ResponsesTerminalError)) throw error;
+    accountFailedTurn(error.response);
     if (
       error.status === "incomplete" &&
       (!hasGatewayRecallTool(req.tools) || !hasRecallToolUse(error.response))
@@ -21012,14 +21001,9 @@ async function handleProvisionalConversationTurn(
   }
   abortScope.dispose();
   if (accumulated.stopReason === "error") {
-    return errorResponse(
-      502,
-      `The upstream model ${accumulated.model || req.model} failed while resuming the conversation (finish_reason: error).` +
-        (upstreamErrorMessage
-          ? ` Provider message: ${upstreamErrorMessage}`
-          : "") +
-        " Please retry the request.",
-    );
+    // Keep the provider's own message out of the reply, like the !ok path above.
+    accountFailedTurn(accumulated);
+    return errorResponse(502, "Upstream response ended with an error");
   }
   const response = nonStreamHttpResponse(
     accumulated,
