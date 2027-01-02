@@ -107,3 +107,22 @@ Reviewers must:
 PRs that touch correctness-critical paths (sync engine, hashing, lifecycle,
 migrations) require adversarial review regardless of size. Mechanical or
 test-only PRs may skip it at reviewer discretion.
+
+## 7. What a person has to approve
+
+People review the approach to encryption, sync and stored formats. Everything else
+merges on passing checks plus the second agent's review in §6.
+
+- `.github/human-review-paths` lists the files. Add new ones there when code starts to
+  hold keys, decide what sync sends, or define a stored format.
+- A pull request that changes one of them has to fill in "The approach" from
+  `.github/PULL_REQUEST_TEMPLATE.md`. The reviewer decides from that text and a quick
+  look at the code, so it has to be true and complete in plain words.
+- When it is ready for review, the `Human review` check waits until a reviewer of the
+  `encryption-review` environment chooses "Review deployments" on the run's page.
+  Agents must never approve it, whatever account they work from.
+- An approval carries over to later commits as long as none of the listed files change.
+
+The code itself is covered by tests: `marker-phrase.integration.test.ts` (nothing
+readable reaches the server) and `pnpm mutation:crypto` (the encryption tests notice
+broken code, see [MUTATION_TESTING.md](MUTATION_TESTING.md)).
